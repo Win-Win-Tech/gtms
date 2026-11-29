@@ -10,10 +10,28 @@ For the full list of settings and their values, see
 https://docs.djangoproject.com/en/5.2/ref/settings/
 """
 
+import os
 from pathlib import Path
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent
+
+
+def _env_bool(name: str, default: bool = False) -> bool:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _extract_email(raw: str) -> str:
+    text = (raw or "").strip()
+    if "<" in text and ">" in text:
+        start = text.rfind("<") + 1
+        end = text.rfind(">")
+        if end > start:
+            return text[start:end].strip().lower()
+    return text.lower()
 
 
 # Quick-start development settings - unsuitable for production
@@ -43,6 +61,7 @@ INSTALLED_APPS = [
     'checkin',
     'tourlog',
     'dashboard',
+    'mailer',
     'corsheaders',
 ]
 
@@ -168,5 +187,68 @@ SIMPLE_JWT = {
     'BLACKLIST_AFTER_ROTATION': True,
     'AUTH_HEADER_TYPES': ('Bearer',),
 }
+
+
+# ---------------------------------------------------------------------------
+# Email (Hostinger / MailChannels)
+# ---------------------------------------------------------------------------
+# Hostinger rejects outbound when From ≠ SMTP login. After MailChannels spam
+# locks on ravit@, keep SMTP auth on sales@ so Celery can send. Optionally set
+# EMAIL_REPLY_TO=ravit@… so replies still reach the founder mailbox.
+# When Hostinger unlocks ravit@ and DKIM is enabled, set BOTH:
+#   EMAIL_HOST_USER=ravit@cloudgentechnologies.com
+#   DEFAULT_FROM_EMAIL=ravit@cloudgentechnologies.com
+# ---------------------------------------------------------------------------
+EMAIL_BACKEND = os.environ.get(
+    "EMAIL_BACKEND",
+    "django.core.mail.backends.smtp.EmailBackend",
+)
+EMAIL_HOST = os.environ.get("EMAIL_HOST", "smtp.hostinger.com")
+EMAIL_PORT = int(os.environ.get("EMAIL_PORT", "465"))
+EMAIL_USE_SSL = _env_bool("EMAIL_USE_SSL", True)
+EMAIL_USE_TLS = _env_bool("EMAIL_USE_TLS", False)
+EMAIL_HOST_USER = os.environ.get(
+    "EMAIL_HOST_USER",
+    "sales@cloudgentechnologies.com",
+).strip()
+EMAIL_HOST_PASSWORD = os.environ.get("EMAIL_HOST_PASSWORD", "").strip()
+EMAIL_TIMEOUT = int(os.environ.get("EMAIL_TIMEOUT", "20"))
+
+_sales = "sales@cloudgentechnologies.com"
+_founder = "ravit@cloudgentechnologies.com"
+_smtp_addr = _extract_email(EMAIL_HOST_USER) or _sales
+_configured_from = os.environ.get("DEFAULT_FROM_EMAIL", "").strip()
+_configured_from_addr = _extract_email(_configured_from) if _configured_from else ""
+
+# Auth mailbox always wins — mismatched From is a common Hostinger silent failure.
+if _configured_from_addr and _configured_from_addr != _smtp_addr:
+    # Keep display name if present, but force the mailbox to the SMTP user.
+    DEFAULT_FROM_EMAIL = f"CloudGen Technologies <{_smtp_addr}>"
+else:
+    DEFAULT_FROM_EMAIL = _configured_from or f"CloudGen Technologies <{_smtp_addr}>"
+
+SERVER_EMAIL = DEFAULT_FROM_EMAIL
+EMAIL_REPLY_TO = os.environ.get("EMAIL_REPLY_TO", _founder).strip() or None
+
+# ---------------------------------------------------------------------------
+# Celery
+# ---------------------------------------------------------------------------
+CELERY_BROKER_URL = os.environ.get(
+    "CELERY_BROKER_URL",
+    "redis://127.0.0.1:6379/0",
+)
+CELERY_RESULT_BACKEND = os.environ.get(
+    "CELERY_RESULT_BACKEND",
+    CELERY_BROKER_URL,
+)
+CELERY_ACCEPT_CONTENT = ["json"]
+CELERY_TASK_SERIALIZER = "json"
+CELERY_RESULT_SERIALIZER = "json"
+CELERY_TIMEZONE = TIME_ZONE
+CELERY_TASK_TRACK_STARTED = True
+CELERY_TASK_TIME_LIMIT = int(os.environ.get("CELERY_TASK_TIME_LIMIT", "120"))
+# Fail fast in local/dev when Redis is down instead of hanging forever.
+CELERY_TASK_ALWAYS_EAGER = _env_bool("CELERY_TASK_ALWAYS_EAGER", False)
+CELERY_TASK_EAGER_PROPAGATES = True
 
 
