@@ -24,5 +24,6 @@ urlpatterns = [
     path('checkin/', include('checkin.urls')),
     path('tourlog/', include('tourlog.urls')),
     path('dashboard/', include('dashboard.urls')),
+    path('mail/', include('mailer.urls')),
 ]
 
