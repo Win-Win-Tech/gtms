@@ -681,7 +681,6 @@ def resolve_ticket(*, ticket_id, actor, summary):
     return ticket
 
 
-@transaction.atomic
 def viewer_can_close(user, ticket):
     """
     Close is allowed on RESOLVED / REFERRED_BACK for the ticket creator
@@ -699,6 +698,7 @@ def viewer_can_close(user, ticket):
     return is_support_console_user(user)
 
 
+@transaction.atomic
 def close_ticket(
     *,
     ticket_id,
