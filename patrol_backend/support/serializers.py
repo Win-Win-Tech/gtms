@@ -17,6 +17,7 @@ from .services import (
     TicketWorkflowError,
     compute_ticket_durations,
     create_ticket,
+    viewer_can_close,
     viewer_can_mutate,
 )
 from .sla import sla_hours_for_priority, ticket_is_overdue
@@ -243,6 +244,7 @@ class SupportTicketDetailSerializer(SupportTicketListSerializer):
     referred_back_reason = serializers.CharField(read_only=True)
     auto_closed = serializers.BooleanField(read_only=True)
     can_act = serializers.SerializerMethodField()
+    can_close = serializers.SerializerMethodField()
 
     class Meta(SupportTicketListSerializer.Meta):
         fields = SupportTicketListSerializer.Meta.fields + [
@@ -258,6 +260,7 @@ class SupportTicketDetailSerializer(SupportTicketListSerializer):
             "auto_closed",
             "status_entered_at",
             "can_act",
+            "can_close",
             "resolved_at",
             "closed_at",
         ]
@@ -270,6 +273,11 @@ class SupportTicketDetailSerializer(SupportTicketListSerializer):
         request = self.context.get("request")
         user = getattr(request, "user", None) if request else None
         return viewer_can_mutate(user, obj)
+
+    def get_can_close(self, obj):
+        request = self.context.get("request")
+        user = getattr(request, "user", None) if request else None
+        return viewer_can_close(user, obj)
 
     def _filtered_activity_qs(self, obj):
         qs = obj.activity_logs.select_related("actor").all()

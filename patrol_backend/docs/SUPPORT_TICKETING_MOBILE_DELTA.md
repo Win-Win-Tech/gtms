@@ -16,7 +16,7 @@ Scan / unscheduled patrol APIs are unchanged.
 ## What mobile must change
 
 1. **Status `INVALID` is gone.** The replacement is `REFERRED_BACK`. Existing invalid tickets are migrated to `REFERRED_BACK` and the old reason is copied onto `referred_back_reason`. `invalidation_reason` is still returned and mirrors the refer-back reason for one release.
-2. **Requester close and reopen** apply when status is `RESOLVED` **or** `REFERRED_BACK`. Comment and media on close are optional. `CLOSED` still cannot be reopened by the requester.
+2. **Close and reopen** on `RESOLVED` or `REFERRED_BACK`: creator and **any support user** may close (assignee lock does not apply). Creator may reopen those statuses; `CLOSED` still cannot be reopened by the requester.
 3. **Refer back clears the assignee.** `current_assignee` becomes `null`. Assignment history is not deleted (it stays on the ticket for web reports). The requester is notified (`support_ticket_referred_back`).
 4. **Auto-close.** After 24 hours in `RESOLVED` or `REFERRED_BACK`, the server sets `status=CLOSED` and `auto_closed=true`. The 24h clock is `status_entered_at` and restarts if the ticket re-enters those statuses. No push/email is sent for auto-close.
 5. **Lists.**
@@ -60,7 +60,7 @@ Do not send or filter `INVALID`.
 | `POST` | `/support/tickets/<id>/actions/` | Both | New action `refer_back`. `invalidate` is a deprecated alias and now returns `REFERRED_BACK`. |
 | `POST` | `/support/tickets/<id>/refer-back/` | Support assignee or Super Admin | New. Same body as the action. |
 | `POST` | `/support/tickets/<id>/invalidate/` | Support | Deprecated alias of refer-back. |
-| `POST` | `/support/tickets/<id>/close/` | Creator, or assignee / Super Admin | Creator may close `RESOLVED` or `REFERRED_BACK` (comment and media optional). |
+| `POST` | `/support/tickets/<id>/close/` | Creator, or any support user | Close `RESOLVED` or `REFERRED_BACK` (comment and media optional). Assignee lock does not apply. Detail includes `can_close`. |
 | `POST` | `/support/tickets/<id>/reopen/` | Creator or support | Creator: `RESOLVED` or `REFERRED_BACK` only. Support: also `CLOSED` (comment required). |
 | `POST` | `/support/tickets/<id>/comments/` | Viewer who `can_act` | Blocked on `CLOSED`, and blocked for a support user who is not the assignee. |
 
@@ -130,9 +130,9 @@ Notification type for the requester: `support_ticket_referred_back`
 
 ---
 
-## 2. Creator closes a resolved or referred-back ticket
+## 2. Close a resolved or referred-back ticket
 
-Comment and files are optional. Same multipart fields as before (`assets`, `audio`) when sending evidence.
+Allowed for the **ticket creator** and **any support user** (not only the assignee). Comment and files are optional. Same multipart fields as before (`assets`, `audio`) when sending evidence. Detail responses include `can_close: true` when the viewer may close.
 
 ```bash
 curl -sS -X POST "http://127.0.0.1:8000/support/tickets/TICKET_ID/close/" \
@@ -286,6 +286,6 @@ Activity action: `AUTO_CLOSED`. There is no notification and no email for this e
 
 - Replace any Invalid chip, filter, or button with **Referred back**.
 - On `REFERRED_BACK` or `CLOSED`, show `referred_back_reason` (fall back to `invalidation_reason`).
-- Requester actions on `RESOLVED` and `REFERRED_BACK`: **Close** (optional comment/media) and **Reopen**.
+- Creator and any support user: **Close** on `RESOLVED` / `REFERRED_BACK` (optional comment/media). Use detail `can_close`. Creator also gets **Reopen** on those statuses.
 - If `can_act` is false, render the ticket read-only (support user looking at someone else’s assignment).
 - If `auto_closed` is true, label the closed ticket as auto-closed.

@@ -682,6 +682,23 @@ def resolve_ticket(*, ticket_id, actor, summary):
 
 
 @transaction.atomic
+def viewer_can_close(user, ticket):
+    """
+    Close is allowed on RESOLVED / REFERRED_BACK for the ticket creator
+    or any support console user (assignee lock does not apply).
+    """
+    if not user or not getattr(user, "is_authenticated", False):
+        return False
+    if ticket.status not in (
+        SupportTicket.Status.RESOLVED,
+        SupportTicket.Status.REFERRED_BACK,
+    ):
+        return False
+    if _is_creator(user, ticket):
+        return True
+    return is_support_console_user(user)
+
+
 def close_ticket(
     *,
     ticket_id,
@@ -694,15 +711,12 @@ def close_ticket(
     Close a ticket.
 
     - Creator: RESOLVED or REFERRED_BACK (comment and media optional).
-    - Assignee or Super Admin: RESOLVED.
-    - Super Admin may also close REFERRED_BACK.
+    - Any SUPPORT / Super Admin: RESOLVED or REFERRED_BACK (assignee lock does not apply).
 
     Optional proof/evidence media is attached in the same transaction.
     Manual close sets auto_closed False. Celery auto-close does not use this path.
     """
     ticket = _lock_ticket(ticket_id)
-    creator = _is_creator(actor, ticket)
-    support_actor = is_support_console_user(actor)
     closable = (
         SupportTicket.Status.RESOLVED,
         SupportTicket.Status.REFERRED_BACK,
@@ -711,15 +725,9 @@ def close_ticket(
         raise TicketWorkflowError(
             f"Only RESOLVED or REFERRED_BACK tickets can be closed (current: {ticket.status})."
         )
-    if creator and ticket.status in closable:
-        pass
-    elif support_actor and ticket.status == SupportTicket.Status.RESOLVED:
-        assert_viewer_may_mutate(ticket, actor)
-    elif is_super_admin_user(actor) and ticket.status == SupportTicket.Status.REFERRED_BACK:
-        pass
-    else:
+    if not viewer_can_close(actor, ticket):
         raise TicketWorkflowError(
-            "Only the ticket creator, the current assignee, or Super Admin can close this ticket.",
+            "Only the ticket creator or a support user can close this ticket.",
             http_status=403,
             code="forbidden",
         )

@@ -766,7 +766,8 @@ class TicketCloseView(APIView):
     POST /support/tickets/<id>/close/
     JSON or multipart; optional proof/evidence media (assets/audio like create).
 
-    Creator may close RESOLVED or REFERRED_BACK. Assignee or Super Admin may close RESOLVED.
+    Creator or any support user may close RESOLVED or REFERRED_BACK
+    (assignee lock does not apply to close).
     """
 
     permission_classes = [permissions.IsAuthenticated]

@@ -2311,18 +2311,14 @@ class SupportTicketingWorkflowV2Tests(TestCase):
         pickup = self._actions(ticket_id, {"action": "pickup"}, self.support_a)
         self.assertEqual(pickup.status_code, status.HTTP_400_BAD_REQUEST)
 
-        closed = self.client.post(
-            f"/support/tickets/{ticket_id}/close/",
-            {"comment": "I will handle it offline"},
-            format="json",
-        )
-        # client is still support_a from pickup attempt; creator must close
-        self.assertNotEqual(closed.status_code, status.HTTP_200_OK)
+        # Any support user may close REFERRED_BACK (assignee lock does not apply)
+        detail = self.client.get(f"/support/tickets/{ticket_id}/")
+        self.assertEqual(detail.status_code, status.HTTP_200_OK, detail.data)
+        self.assertTrue(detail.data["data"].get("can_close"))
 
-        self.client.force_authenticate(user=self.guard)
         closed = self.client.post(
             f"/support/tickets/{ticket_id}/close/",
-            {"comment": "Closing after refer back"},
+            {"comment": "Support closing after refer back"},
             format="json",
         )
         self.assertEqual(closed.status_code, status.HTTP_200_OK, closed.data)
@@ -2353,6 +2349,49 @@ class SupportTicketingWorkflowV2Tests(TestCase):
         self.assertEqual(
             str(pickup2.data["data"]["current_assignee"]), str(self.support_b.id)
         )
+
+        # Creator can still close REFERRED_BACK
+        data3 = self._create(self.guard, subject="Creator closes refer")
+        ticket3 = data3["id"]
+        self._actions(
+            ticket3,
+            {"action": "refer_back", "reason": "Need more info"},
+            self.support_a,
+        )
+        self.client.force_authenticate(user=self.guard)
+        creator_close = self.client.post(
+            f"/support/tickets/{ticket3}/close/",
+            {"comment": "Closing myself"},
+            format="json",
+        )
+        self.assertEqual(creator_close.status_code, status.HTTP_200_OK, creator_close.data)
+        self.assertEqual(creator_close.data["data"]["status"], SupportTicket.Status.CLOSED)
+
+    def test_any_support_can_close_resolved_not_only_assignee(self):
+        data = self._create(self.guard, subject="Close by other support")
+        ticket_id = data["id"]
+        self._actions(ticket_id, {"action": "pickup"}, self.support_a)
+        resolved = self._actions(
+            ticket_id,
+            {"action": "resolve", "resolution": "Fixed"},
+            self.support_a,
+        )
+        self.assertEqual(resolved.status_code, status.HTTP_200_OK, resolved.data)
+
+        # Non-assignee support may close; can_act stays false, can_close is true
+        self.client.force_authenticate(user=self.support_b)
+        detail = self.client.get(f"/support/tickets/{ticket_id}/")
+        self.assertEqual(detail.status_code, status.HTTP_200_OK, detail.data)
+        self.assertFalse(detail.data["data"].get("can_act"))
+        self.assertTrue(detail.data["data"].get("can_close"))
+
+        closed = self.client.post(
+            f"/support/tickets/{ticket_id}/close/",
+            {"comment": "Closing as peer support"},
+            format="json",
+        )
+        self.assertEqual(closed.status_code, status.HTTP_200_OK, closed.data)
+        self.assertEqual(closed.data["data"]["status"], SupportTicket.Status.CLOSED)
 
     def test_auto_close_after_24h_and_timer_resets_on_reentry(self):
         stale = self._create(self.guard, subject="Stale resolved")
