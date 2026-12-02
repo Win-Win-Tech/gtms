@@ -13,6 +13,11 @@ from .serializers import (
     LocationSiteSerializer,
     VendorSerializer,
 )
+from .audit_helpers import (
+    audit_scheduler_attempt,
+    audit_scheduler_failed,
+    audit_scheduler_success,
+)
 from rest_framework.decorators import action
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -38,6 +43,13 @@ from patrol_backend.utils.timezone_utils import (
 
 logger = logging.getLogger(__name__)
 from datetime import date
+
+
+def _request_actor(request):
+    user = getattr(request, "user", None)
+    if user is not None and getattr(user, "is_authenticated", False):
+        return user
+    return None
 
 
 def _parse_location_uuid(location_id):
@@ -260,7 +272,39 @@ def _get_monthly_location_summary_data_v2(location_id, year, month, search=None,
 class LocationViewSet(viewsets.ModelViewSet):
     queryset = Location.objects.all()
     serializer_class = LocationSerializer
-    
+
+    def create(self, request, *args, **kwargs):
+        actor = _request_actor(request)
+        audit_scheduler_attempt("org", "create", actor=actor)
+        try:
+            response = super().create(request, *args, **kwargs)
+        except Exception:
+            audit_scheduler_failed("org", "create", actor=actor)
+            raise
+        org_id = None
+        try:
+            org_id = (response.data or {}).get("id")
+        except Exception:
+            org_id = None
+        audit_scheduler_success("org", "create", actor=actor, org_id=org_id)
+        return response
+
+    def update(self, request, *args, **kwargs):
+        actor = _request_actor(request)
+        org_id = kwargs.get("pk")
+        audit_scheduler_attempt("org", "update", actor=actor, org_id=org_id)
+        try:
+            response = super().update(request, *args, **kwargs)
+        except Exception:
+            audit_scheduler_failed("org", "update", actor=actor, org_id=org_id)
+            raise
+        try:
+            org_id = (response.data or {}).get("id") or org_id
+        except Exception:
+            pass
+        audit_scheduler_success("org", "update", actor=actor, org_id=org_id)
+        return response
+
     def perform_create(self, serializer):
         # Save the new location
         instance = serializer.save(created_by=self.request.user)
@@ -331,9 +375,18 @@ class LocationViewSet(viewsets.ModelViewSet):
             )
             return Response(serializer.data)
 
-        serializer = LocationSiteSerializer(data=request.data, context={"request": request})
-        serializer.is_valid(raise_exception=True)
-        site = serializer.save(location=location)
+        actor = _request_actor(request)
+        audit_scheduler_attempt("site", "create", actor=actor, org_id=location.id)
+        try:
+            serializer = LocationSiteSerializer(data=request.data, context={"request": request})
+            serializer.is_valid(raise_exception=True)
+            site = serializer.save(location=location)
+        except Exception:
+            audit_scheduler_failed("site", "create", actor=actor, org_id=location.id)
+            raise
+        audit_scheduler_success(
+            "site", "create", actor=actor, org_id=location.id, site_id=site.id
+        )
         return Response(
             LocationSiteSerializer(site, context={"request": request}).data,
             status=http_status.HTTP_201_CREATED,
@@ -342,8 +395,13 @@ class LocationViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=['patch', 'delete'], url_path=r'sites/(?P<site_id>[^/.]+)')
     def site_detail(self, request, pk=None, site_id=None):
         location = self.get_object()
+        actor = _request_actor(request)
         site = location.sites.filter(id=site_id, is_active=True).first()
         if not site:
+            if request.method != 'DELETE':
+                audit_scheduler_failed(
+                    "site", "update", actor=actor, org_id=location.id, site_id=site_id
+                )
             return Response({'error': 'Site not found'}, status=http_status.HTTP_404_NOT_FOUND)
 
         if request.method == 'DELETE':
@@ -351,17 +409,73 @@ class LocationViewSet(viewsets.ModelViewSet):
             site.save(update_fields=['is_active'])
             return Response(status=http_status.HTTP_204_NO_CONTENT)
 
-        serializer = LocationSiteSerializer(
-            site, data=request.data, partial=True, context={"request": request}
+        audit_scheduler_attempt(
+            "site", "update", actor=actor, org_id=location.id, site_id=site.id
         )
-        serializer.is_valid(raise_exception=True)
-        serializer.save()
+        try:
+            serializer = LocationSiteSerializer(
+                site, data=request.data, partial=True, context={"request": request}
+            )
+            serializer.is_valid(raise_exception=True)
+            serializer.save()
+        except Exception:
+            audit_scheduler_failed(
+                "site", "update", actor=actor, org_id=location.id, site_id=site.id
+            )
+            raise
+        audit_scheduler_success(
+            "site", "update", actor=actor, org_id=location.id, site_id=site.id
+        )
         return Response(LocationSiteSerializer(site, context={"request": request}).data)
 
 
 class ShiftViewSet(viewsets.ModelViewSet):
     queryset = Shift.objects.all().prefetch_related('sites')
     serializer_class = ShiftSerializer
+
+    def create(self, request, *args, **kwargs):
+        actor = _request_actor(request)
+        org_id = request.data.get("location") if hasattr(request, "data") else None
+        audit_scheduler_attempt("shift", "create", actor=actor, org_id=org_id)
+        try:
+            response = super().create(request, *args, **kwargs)
+        except Exception:
+            audit_scheduler_failed("shift", "create", actor=actor, org_id=org_id)
+            raise
+        shift_id = None
+        try:
+            shift_id = (response.data or {}).get("id")
+            org_id = (response.data or {}).get("location") or org_id
+        except Exception:
+            pass
+        audit_scheduler_success(
+            "shift", "create", actor=actor, org_id=org_id, shift_id=shift_id
+        )
+        return response
+
+    def update(self, request, *args, **kwargs):
+        actor = _request_actor(request)
+        shift_id = kwargs.get("pk")
+        org_id = request.data.get("location") if hasattr(request, "data") else None
+        audit_scheduler_attempt(
+            "shift", "update", actor=actor, org_id=org_id, shift_id=shift_id
+        )
+        try:
+            response = super().update(request, *args, **kwargs)
+        except Exception:
+            audit_scheduler_failed(
+                "shift", "update", actor=actor, org_id=org_id, shift_id=shift_id
+            )
+            raise
+        try:
+            shift_id = (response.data or {}).get("id") or shift_id
+            org_id = (response.data or {}).get("location") or org_id
+        except Exception:
+            pass
+        audit_scheduler_success(
+            "shift", "update", actor=actor, org_id=org_id, shift_id=shift_id
+        )
+        return response
 
     @action(detail=False, methods=['get'], url_path='by-location/(?P<location_id>[^/.]+)')
     def by_location(self, request, location_id=None):

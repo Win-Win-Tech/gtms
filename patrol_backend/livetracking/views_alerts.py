@@ -10,6 +10,11 @@ from rest_framework.views import APIView
 from authapp.models import Role
 from authapp.site_access import assert_caller_can_access_site, get_site_or_error, is_org_admin
 
+from .audit_helpers import (
+    audit_livetracking_attempt,
+    audit_livetracking_failed,
+    audit_livetracking_success,
+)
 from .models import SiteAlertRecipientConfig, TrackingAlertRecipient
 from .serializers import (
     SiteAlertRecipientConfigBulkSerializer,
@@ -101,6 +106,8 @@ class TrackingAlertReadView(APIView):
     permission_classes = [IsAuthenticated]
 
     def post(self, request, alert_id):
+        action_name = "alert-read"
+        actor = request.user
         try:
             row = TrackingAlertRecipient.objects.select_related(
                 "alert",
@@ -112,12 +119,19 @@ class TrackingAlertReadView(APIView):
                 channel=TrackingAlertRecipient.Channel.IN_APP,
             )
         except TrackingAlertRecipient.DoesNotExist:
+            audit_livetracking_failed(
+                action_name, actor=actor, alert_id=alert_id, reason="not found"
+            )
             return Response({"error": "Not found"}, status=status.HTTP_404_NOT_FOUND)
 
+        site_id = getattr(getattr(row, "alert", None), "site_id", None)
         if row.read_at is None:
             row.read_at = timezone.now()
             row.save(update_fields=["read_at"])
 
+        audit_livetracking_success(
+            action_name, actor=actor, alert_id=alert_id, site_id=site_id
+        )
         return Response(TrackingAlertInboxSerializer(row).data)
 
 
@@ -127,12 +141,17 @@ class TrackingAlertReadAllView(APIView):
     permission_classes = [IsAuthenticated]
 
     def post(self, request):
+        action_name = "alert-read-all"
+        actor = request.user
         now = timezone.now()
         updated = TrackingAlertRecipient.objects.filter(
             user=request.user,
             channel=TrackingAlertRecipient.Channel.IN_APP,
             read_at__isnull=True,
         ).update(read_at=now)
+        audit_livetracking_success(
+            action_name, actor=actor, result_count=updated
+        )
         return Response({"marked_read": updated})
 
 
@@ -154,46 +173,70 @@ class SiteAlertRecipientConfigView(APIView):
         return Response(SiteAlertRecipientConfigSerializer(configs, many=True).data)
 
     def put(self, request, site_id):
-        site = get_site_or_error(site_id)
-        _assert_can_manage_site_alert_config(request.user, site)
+        action_name = "alert-recipients-update"
+        actor = request.user
+        audit_livetracking_attempt(action_name, actor=actor, site_id=site_id)
+        try:
+            site = get_site_or_error(site_id)
+            _assert_can_manage_site_alert_config(request.user, site)
 
-        serializer = SiteAlertRecipientConfigBulkSerializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
-        items = serializer.validated_data["configs"]
+            serializer = SiteAlertRecipientConfigBulkSerializer(data=request.data)
+            serializer.is_valid(raise_exception=True)
+            items = serializer.validated_data["configs"]
 
-        role_ids = set()
-        for item in items:
-            role_ids.add(item["subject_role"].id)
-            role_ids.add(item["recipient_role"].id)
+            role_ids = set()
+            for item in items:
+                role_ids.add(item["subject_role"].id)
+                role_ids.add(item["recipient_role"].id)
 
-        valid_roles = Role.objects.filter(
-            id__in=role_ids,
-            location_id=site.location_id,
-        )
-        valid_role_ids = set(valid_roles.values_list("id", flat=True))
-        invalid = [str(rid) for rid in role_ids if rid not in valid_role_ids]
-        if invalid:
-            raise ValidationError({"configs": f"Invalid role(s) for this organisation: {', '.join(invalid)}"})
-
-        SiteAlertRecipientConfig.objects.filter(site=site).delete()
-        created = []
-        for item in items:
-            if not item.get("notify_boundary_breach") and not item.get("notify_location_missing"):
-                continue
-            created.append(
-                SiteAlertRecipientConfig.objects.create(
-                    site=site,
-                    subject_role=item["subject_role"],
-                    recipient_role=item["recipient_role"],
-                    notify_boundary_breach=item.get("notify_boundary_breach", False),
-                    notify_location_missing=item.get("notify_location_missing", False),
-                )
+            valid_roles = Role.objects.filter(
+                id__in=role_ids,
+                location_id=site.location_id,
             )
+            valid_role_ids = set(valid_roles.values_list("id", flat=True))
+            invalid = [str(rid) for rid in role_ids if rid not in valid_role_ids]
+            if invalid:
+                audit_livetracking_failed(
+                    action_name, actor=actor, site_id=site_id, reason="invalid roles"
+                )
+                raise ValidationError(
+                    {"configs": f"Invalid role(s) for this organisation: {', '.join(invalid)}"}
+                )
 
-        logger.info(
-            "[ALERT_CONFIG] Site %s updated with %s subject→recipient configs by %s",
-            site.id,
-            len(created),
-            request.user.email,
-        )
-        return Response(SiteAlertRecipientConfigSerializer(created, many=True).data)
+            SiteAlertRecipientConfig.objects.filter(site=site).delete()
+            created = []
+            for item in items:
+                if not item.get("notify_boundary_breach") and not item.get(
+                    "notify_location_missing"
+                ):
+                    continue
+                created.append(
+                    SiteAlertRecipientConfig.objects.create(
+                        site=site,
+                        subject_role=item["subject_role"],
+                        recipient_role=item["recipient_role"],
+                        notify_boundary_breach=item.get("notify_boundary_breach", False),
+                        notify_location_missing=item.get("notify_location_missing", False),
+                    )
+                )
+
+            logger.info(
+                "[ALERT_CONFIG] Site %s updated with %s subject→recipient configs by %s",
+                site.id,
+                len(created),
+                request.user.email,
+            )
+            audit_livetracking_success(
+                action_name,
+                actor=actor,
+                site_id=site_id,
+                result_count=len(created),
+            )
+            return Response(SiteAlertRecipientConfigSerializer(created, many=True).data)
+        except (PermissionDenied, ValidationError):
+            raise
+        except Exception:
+            audit_livetracking_failed(
+                action_name, actor=actor, site_id=site_id, reason="error"
+            )
+            raise

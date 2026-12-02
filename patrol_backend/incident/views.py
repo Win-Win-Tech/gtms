@@ -15,6 +15,13 @@ from .exports import (
     generate_incident_pdf,
     get_incident_export_queryset,
 )
+from .audit_helpers import (
+    audit_incident_attempt,
+    audit_incident_failed,
+    audit_incident_success,
+    ids_from_incident,
+    ids_from_request_data,
+)
 from .models import incidentreport
 from .serializers import IncidentSerializer
 from twilio.rest import Client
@@ -43,6 +50,11 @@ class IncidentReportView(APIView):
         parser_classes = [MultiPartParser]
 
         def post(self, request):
+            actor = request.user
+            action = "create"
+            audit_ids = ids_from_request_data(request.data, actor=actor)
+            audit_incident_attempt(action, actor=actor, **audit_ids)
+
             serializer = IncidentSerializer(data=request.data, context={'request': request})
 
             if serializer.is_valid():
@@ -180,9 +192,15 @@ class IncidentReportView(APIView):
                         str(exc),
                     )
 
+                audit_incident_success(
+                    action, actor=actor, **ids_from_incident(incident, actor=actor)
+                )
                 response_serializer = IncidentSerializer(incident, context={'request': request})
                 return Response(response_serializer.data, status=status.HTTP_201_CREATED)
 
+            audit_incident_failed(
+                action, actor=actor, reason="validation", **audit_ids
+            )
             return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
 
@@ -320,32 +338,56 @@ class IncidentReportView(APIView):
 
 class IncidentAssignView(APIView):
     def post(self, request, ticket_number):
+        actor = request.user
+        action = "assign"
+        audit_ids = ids_from_request_data(request.data, actor=actor)
+        audit_incident_attempt(action, actor=actor, **audit_ids)
+
         try:
             incident = incidentreport.objects.get(ticket_number=ticket_number)
         except incidentreport.DoesNotExist:
+            audit_incident_failed(
+                action, actor=actor, reason="not found", **audit_ids
+            )
             return Response({'error': 'Incident not found'}, status=status.HTTP_404_NOT_FOUND)
 
+        audit_ids.update(ids_from_incident(incident, actor=actor))
         incident.assigned_by = request.user
         incident.assigned_to_id = request.data.get('assigned_to')
         incident.assigned_on = timezone.now()
         incident.save()
-        
+
+        audit_incident_success(
+            action, actor=actor, **ids_from_incident(incident, actor=actor)
+        )
         # Return serialized incident with timezone conversion
         serializer = IncidentSerializer(incident, context={'request': request})
         return Response(serializer.data, status=status.HTTP_200_OK)
 
 class IncidentResolveView(APIView):
     def post(self, request, ticket_number):
+        actor = request.user
+        action = "resolve"
+        audit_ids = ids_from_request_data(request.data, actor=actor)
+        audit_incident_attempt(action, actor=actor, **audit_ids)
+
         try:
             incident = incidentreport.objects.get(ticket_number=ticket_number)
         except incidentreport.DoesNotExist:
+            audit_incident_failed(
+                action, actor=actor, reason="not found", **audit_ids
+            )
             return Response({'error': 'Incident not found'}, status=status.HTTP_404_NOT_FOUND)
 
+        audit_ids.update(ids_from_incident(incident, actor=actor))
         incident.resolved_by = request.user
         incident.resolved_on = timezone.now()
         incident.closure_description = request.data.get('closure_description', '')
         incident.save()
-        
+
+        audit_incident_success(
+            action, actor=actor, **ids_from_incident(incident, actor=actor)
+        )
         # Return serialized incident with timezone conversion
         serializer = IncidentSerializer(incident, context={'request': request})
         return Response(serializer.data, status=status.HTTP_200_OK)

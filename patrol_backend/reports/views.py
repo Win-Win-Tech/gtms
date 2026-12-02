@@ -5,6 +5,12 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from reports.audit_helpers import (
+    audit_report_attempt,
+    audit_report_failed,
+    audit_report_success,
+    short_failure_reason,
+)
 from reports.constants import REPORT_CATALOG
 from reports.models import LocationReportEmailConfig, ReportEmailLog
 from reports.serializers import (
@@ -106,10 +112,25 @@ class ReportEmailTestSendView(APIView):
     def post(self, request):
         location_id = request.query_params.get("location_id") or request.data.get("location_id")
         location, err = _resolve_location_for_user(request, location_id)
+        actor = request.user
         if err:
+            audit_report_failed(
+                "test-send",
+                actor=actor,
+                reason=short_failure_reason({"error": err}),
+                org_id=location_id,
+            )
             return Response({"error": err}, status=status.HTTP_400_BAD_REQUEST)
+
+        audit_report_attempt("test-send", actor=actor, org_id=getattr(location, "id", None))
         config = _get_or_create_config(location)
         if not config.recipient_list():
+            audit_report_failed(
+                "test-send",
+                actor=actor,
+                reason="no recipients",
+                org_id=getattr(location, "id", None),
+            )
             return Response(
                 {"error": "Configure at least one recipient before test send"},
                 status=status.HTTP_400_BAD_REQUEST,
@@ -117,5 +138,30 @@ class ReportEmailTestSendView(APIView):
         # Run synchronously for immediate feedback (may take a while)
         from reports.tasks import _process_org_config_force_all
 
-        result = _process_org_config_force_all(config)
+        try:
+            result = _process_org_config_force_all(config)
+        except Exception as exc:
+            audit_report_failed(
+                "test-send",
+                actor=actor,
+                reason=short_failure_reason(exc),
+                org_id=getattr(location, "id", None),
+            )
+            raise
+
+        if result.get("sent") or result.get("attachments_count"):
+            audit_report_success(
+                "test-send",
+                actor=actor,
+                org_id=getattr(location, "id", None),
+                attachment_count=result.get("attachments_count") or 0,
+                recipient_count=len(result.get("recipients") or []),
+            )
+        else:
+            audit_report_failed(
+                "test-send",
+                actor=actor,
+                reason=short_failure_reason(result),
+                org_id=getattr(location, "id", None),
+            )
         return Response(result)

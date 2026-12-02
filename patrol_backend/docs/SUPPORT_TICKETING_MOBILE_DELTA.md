@@ -18,7 +18,7 @@ Scan / unscheduled patrol APIs are unchanged.
 1. **Status `INVALID` is gone.** The replacement is `REFERRED_BACK`. Existing invalid tickets are migrated to `REFERRED_BACK` and the old reason is copied onto `referred_back_reason`. `invalidation_reason` is still returned and mirrors the refer-back reason for one release.
 2. **Close and reopen** on `RESOLVED` or `REFERRED_BACK`: creator and **any support user** may close (assignee lock does not apply). Creator may reopen those statuses; `CLOSED` still cannot be reopened by the requester.
 3. **Refer back clears the assignee.** `current_assignee` becomes `null`. Assignment history is not deleted (it stays on the ticket for web reports). The requester is notified (`support_ticket_referred_back`).
-4. **Auto-close.** After 24 hours in `RESOLVED` or `REFERRED_BACK`, the server sets `status=CLOSED` and `auto_closed=true`. The 24h clock is `status_entered_at` and restarts if the ticket re-enters those statuses. No push/email is sent for auto-close.
+4. **Auto-close.** After 24 hours in `RESOLVED` or `REFERRED_BACK`, the server sets `status=CLOSED` and `auto_closed=true`. The 24h clock is `status_entered_at` and restarts if the ticket re-enters those statuses. No push/in-app notification is sent for auto-close.
 5. **Lists.**
    - `GET /support/tickets/my/` for a normal user is still tickets they created.
    - Org admin (`role=admin`) on that endpoint sees their organisation only.
@@ -278,7 +278,7 @@ After it runs, detail looks like:
 }
 ```
 
-Activity action: `AUTO_CLOSED`. There is no notification and no email for this event. Reopening and later resolving or referring back starts a new 24 hour window.
+Activity action: `AUTO_CLOSED`. There is no notification for this event. Reopening and later resolving or referring back starts a new 24 hour window.
 
 ---
 

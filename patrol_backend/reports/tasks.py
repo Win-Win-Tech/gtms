@@ -12,6 +12,12 @@ import logging
 from celery import shared_task
 from django.db import close_old_connections
 
+from reports.audit_helpers import (
+    audit_report_attempt,
+    audit_report_failed,
+    audit_report_success,
+    short_failure_reason,
+)
 from reports.models import LocationReportEmailConfig, LocationReportEmailItem, ReportEmailLog
 from reports.services.email_sender import send_report_email
 from reports.services.report_generator import report_generate
@@ -227,6 +233,7 @@ def dispatch_org_report_emails():
     generate only reports whose schedule matches today and that have data.
     """
     close_old_connections()
+    audit_report_attempt("dispatch-batch")
     configs = (
         LocationReportEmailConfig.objects.filter(is_enabled=True)
         .select_related("location")
@@ -249,6 +256,26 @@ def dispatch_org_report_emails():
         except Exception as exc:
             logger.exception("dispatch failed for config %s", config.id)
             summary["errors"].append(str(exc))
+            audit_report_failed(
+                "dispatch-batch",
+                reason=short_failure_reason(exc),
+                org_id=getattr(config, "location_id", None),
+            )
+    if summary["errors"]:
+        audit_report_failed(
+            "dispatch-batch",
+            reason="send failed",
+            orgs_count=summary["orgs"],
+            sent_count=summary["sent"],
+            skipped_count=summary["skipped"],
+        )
+    else:
+        audit_report_success(
+            "dispatch-batch",
+            orgs_count=summary["orgs"],
+            sent_count=summary["sent"],
+            skipped_count=summary["skipped"],
+        )
     logger.info("dispatch_org_report_emails summary: %s", summary)
     return summary
 

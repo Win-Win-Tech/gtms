@@ -20,6 +20,7 @@ from .serializers import (
 )
 from patrol_backend.utils.response import api_response
 from django.forms.models import model_to_dict
+from audit.context import audit_print
 
 
 def build_login_user_payload(request, user):
@@ -308,10 +309,37 @@ class UserCreateView(generics.CreateAPIView):
     parser_classes = [JSONParser, MultiPartParser, FormParser]
 
     def create(self, request, *args, **kwargs):
+        # Phase 9 org-users: sparse audit only (never log password/tokens).
+        from scheduler.audit_helpers import (
+            audit_scheduler_attempt,
+            audit_scheduler_failed,
+            audit_scheduler_success,
+        )
+
+        actor = request.user if getattr(request.user, "is_authenticated", False) else None
+        org_id = None
+        try:
+            org_id = request.data.get("location") or request.data.get("location_id")
+        except Exception:
+            org_id = None
+        audit_scheduler_attempt("user", "create", actor=actor, org_id=org_id)
         try:
             response = super().create(request, *args, **kwargs)
+            target_user_id = None
+            try:
+                target_user_id = (response.data or {}).get("id")
+            except Exception:
+                target_user_id = None
+            audit_scheduler_success(
+                "user",
+                "create",
+                actor=actor,
+                org_id=org_id,
+                target_user_id=target_user_id,
+            )
             return Response(api_response("success", "User created successfully", response.data, status.HTTP_201_CREATED))
         except Exception as e:
+            audit_scheduler_failed("user", "create", actor=actor, org_id=org_id)
             return Response(api_response("error", str(e), None, status.HTTP_500_INTERNAL_SERVER_ERROR))
 
 class UserDetailView(generics.RetrieveAPIView):
@@ -337,12 +365,58 @@ class UserUpdateView(generics.UpdateAPIView):
     parser_classes = [JSONParser, MultiPartParser, FormParser]
 
     def update(self, request, *args, **kwargs):
+        # Phase 9 org-users: sparse audit only (never log password/tokens).
+        from scheduler.audit_helpers import (
+            audit_scheduler_attempt,
+            audit_scheduler_failed,
+            audit_scheduler_success,
+        )
+
+        actor = request.user if getattr(request.user, "is_authenticated", False) else None
+        target_user_id = kwargs.get("id") or kwargs.get("pk")
+        org_id = None
+        try:
+            org_id = request.data.get("location") or request.data.get("location_id")
+        except Exception:
+            org_id = None
+        audit_scheduler_attempt(
+            "user",
+            "update",
+            actor=actor,
+            org_id=org_id,
+            target_user_id=target_user_id,
+        )
         try:
             response = super().update(request, *args, **kwargs)
+            try:
+                target_user_id = (response.data or {}).get("id") or target_user_id
+            except Exception:
+                pass
+            audit_scheduler_success(
+                "user",
+                "update",
+                actor=actor,
+                org_id=org_id,
+                target_user_id=target_user_id,
+            )
             return Response(api_response("success", "User updated successfully", response.data, status.HTTP_200_OK))
         except User.DoesNotExist:
+            audit_scheduler_failed(
+                "user",
+                "update",
+                actor=actor,
+                org_id=org_id,
+                target_user_id=target_user_id,
+            )
             return Response(api_response("error", "User not found", None, status.HTTP_404_NOT_FOUND))
         except Exception as e:
+            audit_scheduler_failed(
+                "user",
+                "update",
+                actor=actor,
+                org_id=org_id,
+                target_user_id=target_user_id,
+            )
             return Response(api_response("error", str(e), None, status.HTTP_500_INTERNAL_SERVER_ERROR))
 
 class UserDeleteView(APIView):
@@ -380,12 +454,22 @@ class LoginView(APIView):
     permission_classes = [permissions.AllowAny]
 
     def post(self, request):
+        email = request.data.get('email')
         try:
-            email = request.data.get('email')
             password = request.data.get('password')
+            audit_print(
+                "login attempt received",
+                level="INFO",
+                context={"email": email},
+            )
             user = authenticate(request, email=email, password=password)
             if user:
                 refresh = RefreshToken.for_user(user)
+                audit_print(
+                    "login success",
+                    level="INFO",
+                    context={"email": email, "user_id": str(user.id)},
+                )
                 return Response(
                     api_response(
                         "success",
@@ -398,8 +482,18 @@ class LoginView(APIView):
                         status.HTTP_200_OK,
                     )
                 )
+            audit_print(
+                "login failed: invalid credentials",
+                level="WARN",
+                context={"email": email},
+            )
             return Response(api_response("error", "Invalid credentials", None, status.HTTP_401_UNAUTHORIZED))
         except Exception as e:
+            audit_print(
+                "login failed: unexpected error",
+                level="ERROR",
+                context={"email": email, "error": str(e)[:200]},
+            )
             return Response(api_response("error", str(e), None, status.HTTP_500_INTERNAL_SERVER_ERROR))
 
 
@@ -407,32 +501,72 @@ class RefreshTokenView(APIView):
     permission_classes = [permissions.AllowAny]
 
     def post(self, request):
+        user_id = request.data.get('user_id')
         try:
             refresh_token = request.data.get('refresh_token') or request.data.get('refresh')
-            user_id = request.data.get('user_id')
+            audit_print(
+                "token refresh attempt received",
+                level="INFO",
+                context={"user_id": str(user_id) if user_id else None},
+            )
 
             if not refresh_token:
+                audit_print(
+                    "token refresh failed: missing refresh token",
+                    level="WARN",
+                    context={"user_id": str(user_id) if user_id else None},
+                )
                 return Response(api_response("error", "Refresh token is required", None, status.HTTP_400_BAD_REQUEST))
 
             if not user_id:
+                audit_print(
+                    "token refresh failed: missing user_id",
+                    level="WARN",
+                    context={},
+                )
                 return Response(api_response("error", "User ID is required", None, status.HTTP_400_BAD_REQUEST))
 
             try:
                 refresh = RefreshToken(refresh_token)
             except TokenError:
+                audit_print(
+                    "token refresh failed: invalid or expired refresh token",
+                    level="WARN",
+                    context={"user_id": str(user_id)},
+                )
                 return Response(api_response("error", "Invalid or expired refresh token", None, status.HTTP_401_UNAUTHORIZED))
 
             token_user_id = refresh.payload.get('user_id')
             if str(token_user_id) != str(user_id):
+                audit_print(
+                    "token refresh failed: token user mismatch",
+                    level="WARN",
+                    context={"user_id": str(user_id)},
+                )
                 return Response(api_response("error", "Token does not belong to this user", None, status.HTTP_401_UNAUTHORIZED))
 
             try:
                 user = User.objects.get(id=user_id, is_deleted=False)
                 if not user.is_active:
+                    audit_print(
+                        "token refresh failed: user inactive",
+                        level="WARN",
+                        context={"user_id": str(user_id)},
+                    )
                     return Response(api_response("error", "User is inactive", None, status.HTTP_403_FORBIDDEN))
             except User.DoesNotExist:
+                audit_print(
+                    "token refresh failed: user not found",
+                    level="WARN",
+                    context={"user_id": str(user_id)},
+                )
                 return Response(api_response("error", "User not found", None, status.HTTP_404_NOT_FOUND))
 
+            audit_print(
+                "token refresh success",
+                level="INFO",
+                context={"user_id": str(user.id), "email": user.email},
+            )
             return Response(
                 api_response(
                     "success",
@@ -446,6 +580,14 @@ class RefreshTokenView(APIView):
                 )
             )
         except Exception as e:
+            audit_print(
+                "token refresh failed: unexpected error",
+                level="ERROR",
+                context={
+                    "user_id": str(user_id) if user_id else None,
+                    "error": str(e)[:200],
+                },
+            )
             return Response(api_response("error", str(e), None, status.HTTP_500_INTERNAL_SERVER_ERROR))
 
 # 3. List users with search and filter

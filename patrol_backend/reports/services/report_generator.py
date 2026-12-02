@@ -12,6 +12,12 @@ from io import BytesIO
 from django.conf import settings
 from openpyxl import Workbook
 
+from reports.audit_helpers import (
+    audit_report_attempt,
+    audit_report_failed,
+    audit_report_success,
+    short_failure_reason,
+)
 from reports.constants import REPORT_CATALOG_BY_CODE
 from reports.models import LocationReportEmailItem as Item
 from reports.services.schedule_utils import make_fake_request
@@ -940,16 +946,42 @@ def report_generate(
     Build attachments only when data exists (has_data checked first).
     Returns list of attachment dicts.
     """
+    org_id = getattr(location, "id", None)
+    audit_report_attempt(
+        "generate",
+        actor=user,
+        org_id=org_id,
+        site_id=site_id,
+        report_type=report_code,
+    )
+
     meta = REPORT_CATALOG_BY_CODE.get(report_code) or {}
     if send_pdf and not meta.get("supports_pdf"):
         send_pdf = False
     if send_excel and not meta.get("supports_excel"):
         send_excel = False
     if not send_pdf and not send_excel:
+        audit_report_success(
+            "generate",
+            actor=user,
+            org_id=org_id,
+            site_id=site_id,
+            report_type=report_code,
+            attachment_count=0,
+            row_count=0,
+        )
         return []
 
     handler = _HANDLERS.get(report_code)
     if not handler:
+        audit_report_failed(
+            "generate",
+            actor=user,
+            reason="not found",
+            org_id=org_id,
+            site_id=site_id,
+            report_type=report_code,
+        )
         return []
     has_fn, gen_fn = handler
     request = _fake_req(user, location.id, period, site_id=site_id)
@@ -957,8 +989,35 @@ def report_generate(
 
     try:
         if not has_fn(location.id, period, site_id, request):
+            audit_report_success(
+                "generate",
+                actor=user,
+                org_id=org_id,
+                site_id=site_id,
+                report_type=report_code,
+                attachment_count=0,
+                row_count=0,
+            )
             return []
-        return gen_fn(location.id, period, site_id, request, send_pdf, send_excel, label) or []
-    except Exception:
+        atts = gen_fn(location.id, period, site_id, request, send_pdf, send_excel, label) or []
+        audit_report_success(
+            "generate",
+            actor=user,
+            org_id=org_id,
+            site_id=site_id,
+            report_type=report_code,
+            attachment_count=len(atts),
+            row_count=sum(a.get("row_count") or 0 for a in atts),
+        )
+        return atts
+    except Exception as exc:
         logger.exception("report_generate failed for %s", report_code)
+        audit_report_failed(
+            "generate",
+            actor=user,
+            reason=short_failure_reason(exc),
+            org_id=org_id,
+            site_id=site_id,
+            report_type=report_code,
+        )
         raise

@@ -56,6 +56,7 @@ INSTALLED_APPS = [
     'django_celery_beat',
     'livetracking',  # Sokcet app
     'support',  # Support ticketing
+    'audit.apps.AuditConfig',  # Approach 1 API audit logger
     ]
 
 # Socket config
@@ -101,12 +102,29 @@ MIDDLEWARE = [
     'django.middleware.csrf.CsrfViewMiddleware',
     'django.contrib.auth.middleware.AuthenticationMiddleware',
     'dashboard.middleware.AuditActorMiddleware',
+    'audit.middleware.ApiAuditMiddleware',
     'django.contrib.messages.middleware.MessageMiddleware',
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
 ]
 
 
 CORS_ALLOW_ALL_ORIGINS = True
+
+# Optional Approach 1 audit client headers (web) + expose request correlation id
+from corsheaders.defaults import default_headers as _CORS_DEFAULT_HEADERS
+
+CORS_ALLOW_HEADERS = list(_CORS_DEFAULT_HEADERS) + [
+    "x-client-type",
+    "x-platform",
+    "x-os-version",
+    "x-device-id",
+    "x-browser-name",
+    "x-browser-version",
+    "x-app-version",
+]
+CORS_EXPOSE_HEADERS = [
+    "x-request-id",
+]
 
 #CORS_ALLOWED_ORIGINS = [
 #    "https://evergreenms.cloudgentechnologies.com",
@@ -404,7 +422,37 @@ CELERY_BEAT_SCHEDULE = {
         'task': 'support.tasks.auto_close_resolved_and_referred_tickets',
         'schedule': crontab(minute='*/15'),
     },
+    'cleanup-old-audit-logs': {
+        'task': 'audit.tasks.cleanup_old_audit_logs',
+        'schedule': crontab(hour=3, minute=15),  # daily
+    },
 }
+
+# =====================================================
+# Approach 1 API Audit Logger (flag OFF until enable phase)
+# =====================================================
+# Flip to True after migrate audit + Celery are ready. Env override still wins if set.
+AUDIT_API_LOGGING_ENABLED = True  # set True to enable Approach 1 API audit logging
+# Optional env override:
+_audit_api_logging_env = os.getenv("AUDIT_API_LOGGING_ENABLED", "").lower()
+if _audit_api_logging_env in ("1", "true", "yes"):
+    AUDIT_API_LOGGING_ENABLED = True
+elif _audit_api_logging_env in ("0", "false", "no"):
+    AUDIT_API_LOGGING_ENABLED = False
+AUDIT_API_LOG_RETENTION_DAYS = int(os.getenv("AUDIT_API_LOG_RETENTION_DAYS", "180"))
+AUDIT_DEBUG_LOG_RETENTION_DAYS = int(os.getenv("AUDIT_DEBUG_LOG_RETENTION_DAYS", "45"))
+AUDIT_DEBUG_ERROR_RETENTION_DAYS = int(os.getenv("AUDIT_DEBUG_ERROR_RETENTION_DAYS", "90"))
+# Cap sanitized req/res JSON size stored on ApiAuditLog (chars after sanitize).
+# 2000 keeps ledger rows small; raise via env only if support needs fuller payloads.
+AUDIT_MAX_PAYLOAD_CHARS = int(os.getenv("AUDIT_MAX_PAYLOAD_CHARS", "2000"))
+# Paths that never create API ledger rows (even when audit is enabled).
+# WebSockets are out of scope for ApiAuditMiddleware (HTTP only).
+AUDIT_SKIP_PATH_PREFIXES = (
+    "/static/",
+    "/media/",
+    "/admin/jsi18n/",
+    "/favicon.ico",
+)
 
 # Use Django DB backend for Celery Beat schedule (recommended for production)
 # CELERY_BEAT_SCHEDULER = 'django_celery_beat.schedulers:DatabaseScheduler'  # Commented out to use simple scheduler

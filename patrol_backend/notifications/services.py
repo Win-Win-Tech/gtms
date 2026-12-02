@@ -15,6 +15,11 @@ from django.utils import timezone
 
 from visitor.contact_details import entry_visitor_name
 
+from .audit_helpers import (
+    audit_notify_attempt,
+    audit_notify_failed,
+    audit_notify_success,
+)
 from .models import DeviceToken, NotificationLog
 
 logger = logging.getLogger(__name__)
@@ -130,18 +135,47 @@ def send_push_to_user(
     title: str,
     body: str,
     data: Optional[Dict[str, Any]] = None,
+    *,
+    parent_request_id: Optional[str] = None,
 ) -> tuple[bool, str]:
     """
     Send FCM only (no NotificationLog).
     Use for domains that keep their own inbox (e.g. livetracking alerts).
+
+    parent_request_id: optional correlation id when called from a Celery worker
+    that was enqueued from an HTTP request. Sync HTTP callers omit this — they
+    already share the request thread's request_id via audit_print.
     """
+    notif_type = None
+    if isinstance(data, dict):
+        notif_type = data.get("type") or data.get("alert_type")
+    audit_kwargs = {
+        "user_id": getattr(user, "id", None),
+        "notif_type": notif_type,
+        "parent_request_id": parent_request_id,
+    }
     if not user:
+        audit_notify_failed("push", reason="no user", **audit_kwargs)
         return False, "no_user"
+    audit_notify_attempt("push", **audit_kwargs)
     tokens = get_active_mobile_tokens(user)
+    audit_kwargs["token_count"] = len(tokens)
     if not tokens:
+        audit_notify_failed("push", reason="no tokens", **audit_kwargs)
         return False, "no_active_mobile_tokens"
     str_data = {str(k): str(v) for k, v in (data or {}).items() if v is not None}
-    return _send_fcm(tokens, title, body or "", str_data)
+    # Never pass title/body into audit — ids + type + counts only.
+    ok, detail = _send_fcm(tokens, title, body or "", str_data)
+    if ok:
+        audit_notify_success("push", delivery_status="sent", **audit_kwargs)
+    else:
+        reason = "send failed"
+        if detail == "firebase_not_configured":
+            reason = "firebase not configured"
+        elif detail and detail.startswith("all_failed"):
+            reason = "all failed"
+        audit_notify_failed("push", reason=reason, delivery_status="failed", **audit_kwargs)
+    return ok, detail
 
 
 def _dispatch_notification_inbox_ws(user, log: NotificationLog) -> None:
@@ -181,13 +215,29 @@ def notify_user(
     body: str,
     data: Optional[Dict[str, Any]] = None,
     entry=None,
+    *,
+    parent_request_id: Optional[str] = None,
 ) -> Optional[NotificationLog]:
     """
     Create history row + attempt FCM to android/ios tokens + web inbox WS ping.
     Returns NotificationLog or None if user is missing.
+
+    Sync HTTP callers: audit_print joins the active request_id buffer.
+    Async Celery callers: pass parent_request_id (from capture_parent_request_id
+    at enqueue time) so debug context can correlate back to the HTTP request.
+    Background beat jobs may omit parent_request_id.
     """
+    audit_kwargs = {
+        "user_id": getattr(user, "id", None) if user else None,
+        "notif_type": notif_type,
+        "entry_id": getattr(entry, "id", None) if entry is not None else None,
+        "parent_request_id": parent_request_id,
+    }
     if not user:
+        audit_notify_failed("send", reason="no user", **audit_kwargs)
         return None
+
+    audit_notify_attempt("send", **audit_kwargs)
 
     payload = dict(data or {})
     payload.setdefault("type", notif_type)
@@ -202,32 +252,48 @@ def notify_user(
         channel=NotificationLog.CHANNEL_PUSH,
         delivery_status=NotificationLog.STATUS_PENDING,
     )
+    audit_kwargs["notification_id"] = getattr(log, "id", None)
 
     # Web clients: refresh badge/list even when no mobile tokens exist.
     _dispatch_notification_inbox_ws(user, log)
 
     tokens = get_active_mobile_tokens(user)
+    audit_kwargs["token_count"] = len(tokens)
 
     if not tokens:
         log.delivery_status = NotificationLog.STATUS_SKIPPED
         log.error_message = "no_active_mobile_tokens"
         log.sent_at = timezone.now()
         log.save(update_fields=["delivery_status", "error_message", "sent_at"])
+        audit_notify_success(
+            "send", delivery_status=NotificationLog.STATUS_SKIPPED, **audit_kwargs
+        )
         return log
 
+    # Never audit title/body — NotificationLog already stores them.
     ok, detail = _send_fcm(tokens, title, body, {k: str(v) for k, v in payload.items()})
     log.sent_at = timezone.now()
     if ok:
         log.delivery_status = NotificationLog.STATUS_SENT
         log.error_message = detail if "failed=" in detail else ""
+        log.save(update_fields=["delivery_status", "error_message", "sent_at"])
+        audit_notify_success(
+            "send", delivery_status=NotificationLog.STATUS_SENT, **audit_kwargs
+        )
     else:
         log.delivery_status = NotificationLog.STATUS_FAILED
         log.error_message = detail[:2000]
-    log.save(update_fields=["delivery_status", "error_message", "sent_at"])
+        log.save(update_fields=["delivery_status", "error_message", "sent_at"])
+        audit_notify_failed(
+            "send",
+            reason="send failed",
+            delivery_status=NotificationLog.STATUS_FAILED,
+            **audit_kwargs,
+        )
     return log
 
 
-def notify_visitor_pending(entry) -> None:
+def notify_visitor_pending(entry, *, parent_request_id: Optional[str] = None) -> None:
     """Notify host that an entry needs approval."""
     try:
         host = entry.host
@@ -243,12 +309,21 @@ def notify_visitor_pending(entry) -> None:
             body,
             data=_entry_payload(entry, NotificationLog.TYPE_VISITOR_PENDING),
             entry=entry,
+            parent_request_id=parent_request_id,
         )
     except Exception:
         logger.exception("notify_visitor_pending failed entry=%s", getattr(entry, "id", None))
 
 
-def notify_visitor_host_action(entry, notif_type: str, title: str, body: str, extra=None) -> None:
+def notify_visitor_host_action(
+    entry,
+    notif_type: str,
+    title: str,
+    body: str,
+    extra=None,
+    *,
+    parent_request_id: Optional[str] = None,
+) -> None:
     """Notify created_by / scanned_by after host approve/cancel/revert/reschedule."""
     try:
         actor = entry_notify_actor(entry)
@@ -264,6 +339,7 @@ def notify_visitor_host_action(entry, notif_type: str, title: str, body: str, ex
             body,
             data=_entry_payload(entry, notif_type, extra),
             entry=entry,
+            parent_request_id=parent_request_id,
         )
     except Exception:
         logger.exception(
@@ -273,7 +349,9 @@ def notify_visitor_host_action(entry, notif_type: str, title: str, body: str, ex
         )
 
 
-def notify_vehicle_overstay(entry, recipients) -> int:
+def notify_vehicle_overstay(
+    entry, recipients, *, parent_request_id: Optional[str] = None
+) -> int:
     """
     Write NotificationLog + FCM for each overstay recipient.
     Returns count of logs created (0 if none / failure).
@@ -319,6 +397,7 @@ def notify_vehicle_overstay(entry, recipients) -> int:
                 body,
                 data=_entry_payload(entry, NotificationLog.TYPE_VEHICLE_OVERSTAY, extra),
                 entry=entry,
+                parent_request_id=parent_request_id,
             )
             if log is not None:
                 created += 1
@@ -328,4 +407,21 @@ def notify_vehicle_overstay(entry, recipients) -> int:
                 getattr(entry, "id", None),
                 getattr(user, "id", None),
             )
+    if created:
+        audit_notify_success(
+            "overstay-batch",
+            notif_type=NotificationLog.TYPE_VEHICLE_OVERSTAY,
+            entry_id=getattr(entry, "id", None),
+            result_count=created,
+            parent_request_id=parent_request_id,
+        )
+    else:
+        audit_notify_failed(
+            "overstay-batch",
+            reason="none created",
+            notif_type=NotificationLog.TYPE_VEHICLE_OVERSTAY,
+            entry_id=getattr(entry, "id", None),
+            result_count=0,
+            parent_request_id=parent_request_id,
+        )
     return created

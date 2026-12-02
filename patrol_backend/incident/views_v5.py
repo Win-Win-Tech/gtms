@@ -6,6 +6,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from authapp.site_access import assert_caller_can_access_site, get_site_or_error
+from .audit_helpers import audit_incident_success, ids_from_incident
 from .exports import generate_incident_excel, generate_incident_pdf, get_incident_export_queryset
 from .models import incidentreport
 from .serializers_v5 import IncidentSerializerV5
@@ -66,6 +67,11 @@ class IncidentReportViewV5(IncidentReportView):
             incident.site = site
             incident.location = site.location
             incident.save(update_fields=["site", "location"])
+            audit_incident_success(
+                "update",
+                actor=request.user,
+                **ids_from_incident(incident, actor=request.user),
+            )
             serializer = IncidentSerializerV5(incident, context={"request": request})
             return Response(serializer.data, status=status.HTTP_201_CREATED)
         return response

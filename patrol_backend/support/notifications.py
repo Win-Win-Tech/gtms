@@ -1,7 +1,7 @@
 """
-Support-ticket notifications via the shared notifications app (NotificationLog + FCM)
-plus email for key events (create, assign, close, reopen, SLA).
+Support-ticket notifications via the shared notifications app (NotificationLog + FCM).
 
+Ticket email is disabled — support/email.py is unused by notify paths.
 Never raise into ticket APIs — failures are logged only.
 """
 
@@ -30,15 +30,9 @@ TYPE_TICKET_REOPENED = "support_ticket_reopened"
 TYPE_TICKET_SLA_WARNING = "support_ticket_sla_warning"
 TYPE_TICKET_SLA_BREACH = "support_ticket_sla_breach"
 
-# Events that also send email (in addition to NotificationLog / FCM).
-EMAIL_EVENTS = {
-    TYPE_TICKET_CREATED,
-    TYPE_TICKET_ASSIGNED,
-    TYPE_TICKET_CLOSED,
-    TYPE_TICKET_REOPENED,
-    TYPE_TICKET_SLA_WARNING,
-    TYPE_TICKET_SLA_BREACH,
-}
+# Ticket email channel disabled (in-app NotificationLog / FCM only).
+# support/email.py remains available but is not invoked from notify paths.
+EMAIL_EVENTS: frozenset[str] = frozenset()
 
 # Mobile deep-link keys (SMART PATROL Flutter / FCM data payload).
 MOBILE_CLICK_ACTION = "FLUTTER_NOTIFICATION_CLICK"
@@ -79,23 +73,6 @@ def _ticket_payload(ticket, notif_type: str, extra=None) -> dict:
     return data
 
 
-def _safe_email(user, notif_type: str, title: str, body: str, ticket) -> None:
-    if notif_type not in EMAIL_EVENTS:
-        return
-    try:
-        from .email import format_ticket_email_body, send_support_email
-
-        email_body = format_ticket_email_body(ticket, intro=body or title)
-        send_support_email(to_user=user, subject=title, body=email_body)
-    except Exception:
-        logger.exception(
-            "support email notify failed type=%s ticket=%s user=%s",
-            notif_type,
-            getattr(ticket, "id", None),
-            getattr(user, "id", None),
-        )
-
-
 def _safe_notify(user, notif_type: str, title: str, body: str, ticket, extra=None) -> None:
     if not user:
         return
@@ -116,7 +93,6 @@ def _safe_notify(user, notif_type: str, title: str, body: str, ticket, extra=Non
             getattr(ticket, "id", None),
             getattr(user, "id", None),
         )
-    _safe_email(user, notif_type, title, body, ticket)
 
 
 def notify_ticket_created(ticket) -> int:
@@ -149,7 +125,7 @@ def notify_ticket_assigned(ticket, *, actor=None) -> int:
     """
     Phase 6: notify ticket creator AND SUPPORT agents on pickup/assign/transfer.
 
-    Skips the acting agent to avoid self-notify. Writes NotificationLog rows + email.
+    Skips the acting agent to avoid self-notify. Writes NotificationLog rows (+ FCM).
     """
     assignee = ticket.current_assignee
     assignee_name = ""
@@ -204,7 +180,7 @@ def notify_ticket_closed(ticket, *, actor=None) -> int:
     """
     Phase 6: notify ticket creator AND SUPPORT agents on close.
 
-    Skips the acting agent. Writes NotificationLog rows + email.
+    Skips the acting agent. Writes NotificationLog rows (+ FCM).
     """
     title = f"Ticket {ticket.ticket_number} closed"
     creator_body = "Your support ticket has been closed."

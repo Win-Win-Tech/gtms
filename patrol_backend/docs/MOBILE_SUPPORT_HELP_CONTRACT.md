@@ -201,7 +201,7 @@ Show `message` from the envelope; do not expose stack traces.
 
 - SUPPORT global queue / assign / transfer / dashboard  
 - Internal comments  
-- Email channel  
+- Email channel (disabled for all ticket events; in-app / FCM only)
 - SLA timers  
 - Merging with Incident tickets  
 

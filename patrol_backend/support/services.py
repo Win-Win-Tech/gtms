@@ -10,6 +10,7 @@ from django.utils import timezone
 from django.utils.dateparse import parse_date
 from django.utils.text import get_valid_filename
 
+from audit.context import audit_print
 from authapp.site_access import caller_can_access_site
 from patrol_backend.utils.timezone_utils import (
     convert_date_range_to_utc,
@@ -141,6 +142,50 @@ class TicketWorkflowError(Exception):
         self.code = code or "workflow_error"
 
 
+def _ticket_audit_context(*, ticket_id=None, status=None, action=None, actor=None):
+    """Sparse audit context only — never attach media, tokens, or free-text bodies."""
+    uid = getattr(actor, "id", None) if actor is not None else None
+    return {
+        "ticket_id": str(ticket_id) if ticket_id not in (None, "") else None,
+        "status": status if status not in (None, "") else None,
+        "action": action,
+        "user_id": str(uid) if uid not in (None, "") else None,
+    }
+
+
+def _audit_ticket_attempt(action, *, actor, ticket_id=None, status=None):
+    audit_print(
+        f"ticket {action} attempt",
+        level="INFO",
+        context=_ticket_audit_context(
+            ticket_id=ticket_id, status=status, action=action, actor=actor
+        ),
+    )
+
+
+def _audit_ticket_success(action, *, actor, ticket):
+    audit_print(
+        f"ticket {action} success",
+        level="INFO",
+        context=_ticket_audit_context(
+            ticket_id=getattr(ticket, "id", None),
+            status=getattr(ticket, "status", None),
+            action=action,
+            actor=actor,
+        ),
+    )
+
+
+def _audit_ticket_failed(action, *, actor, ticket_id=None, status=None):
+    audit_print(
+        f"ticket {action} failed",
+        level="WARN",
+        context=_ticket_audit_context(
+            ticket_id=ticket_id, status=status, action=action, actor=actor
+        ),
+    )
+
+
 def log_activity(
     *,
     ticket,
@@ -254,59 +299,69 @@ def create_ticket(
 
     due_at: optional explicit SLA deadline; otherwise derived from priority defaults.
     """
-    media_items = _normalize_media_uploads(
-        uploaded_files=uploaded_files, uploaded_file=uploaded_file
-    )
-    # Validate before inserting so a bad file never leaves an empty ticket + notify.
-    for uploaded, preferred_kind in media_items:
-        kind = infer_attachment_kind(uploaded, preferred_kind)
-        _validate_attachment_file(uploaded, expected_kind=kind)
+    action = "create"
+    _audit_ticket_attempt(action, actor=user)
+    try:
+        media_items = _normalize_media_uploads(
+            uploaded_files=uploaded_files, uploaded_file=uploaded_file
+        )
+        # Validate before inserting so a bad file never leaves an empty ticket + notify.
+        for uploaded, preferred_kind in media_items:
+            kind = infer_attachment_kind(uploaded, preferred_kind)
+            _validate_attachment_file(uploaded, expected_kind=kind)
 
-    organisation, site = resolve_ticket_org_and_site(user, site_id=site_id)
-    ticket_number = SupportTicket.generate_ticket_number()
-    resolved_priority = priority or SupportTicket.Priority.MEDIUM
-    resolved_due = due_at or compute_due_at(priority=resolved_priority)
-    ticket = SupportTicket.objects.create(
-        ticket_number=ticket_number,
-        subject=subject.strip(),
-        description=description.strip(),
-        category=category,
-        priority=resolved_priority,
-        status=SupportTicket.Status.OPEN,
-        created_by=user,
-        organisation=organisation,
-        site=site,
-        current_assignee=None,
-        due_at=resolved_due,
-        status_entered_at=timezone.now(),
-    )
-    log_activity(
-        ticket=ticket,
-        actor=user,
-        action="TICKET_CREATED",
-        new_value=SupportTicket.Status.OPEN,
-        comment=f"Ticket {ticket.ticket_number} created",
-        metadata={
-            "ticket_number": ticket.ticket_number,
-            "priority": ticket.priority,
-            "category_id": str(category.id),
-            "due_at": ticket.due_at.isoformat() if ticket.due_at else None,
-        },
-        is_public=True,
-    )
-    for uploaded, preferred_kind in media_items:
-        kind = infer_attachment_kind(uploaded, preferred_kind)
-        _attach_file_to_ticket(
+        organisation, site = resolve_ticket_org_and_site(user, site_id=site_id)
+        ticket_number = SupportTicket.generate_ticket_number()
+        resolved_priority = priority or SupportTicket.Priority.MEDIUM
+        resolved_due = due_at or compute_due_at(priority=resolved_priority)
+        ticket = SupportTicket.objects.create(
+            ticket_number=ticket_number,
+            subject=subject.strip(),
+            description=description.strip(),
+            category=category,
+            priority=resolved_priority,
+            status=SupportTicket.Status.OPEN,
+            created_by=user,
+            organisation=organisation,
+            site=site,
+            current_assignee=None,
+            due_at=resolved_due,
+            status_entered_at=timezone.now(),
+        )
+        log_activity(
             ticket=ticket,
             actor=user,
-            uploaded_file=uploaded,
-            kind=kind,
-            purpose=TicketAttachment.Purpose.CREATE,
+            action="TICKET_CREATED",
+            new_value=SupportTicket.Status.OPEN,
+            comment=f"Ticket {ticket.ticket_number} created",
+            metadata={
+                "ticket_number": ticket.ticket_number,
+                "priority": ticket.priority,
+                "category_id": str(category.id),
+                "due_at": ticket.due_at.isoformat() if ticket.due_at else None,
+            },
+            is_public=True,
         )
-    from .notifications import notify_ticket_created
+        for uploaded, preferred_kind in media_items:
+            kind = infer_attachment_kind(uploaded, preferred_kind)
+            _attach_file_to_ticket(
+                ticket=ticket,
+                actor=user,
+                uploaded_file=uploaded,
+                kind=kind,
+                purpose=TicketAttachment.Purpose.CREATE,
+            )
+        from .notifications import notify_ticket_created
 
-    notify_ticket_created(ticket)
-    return ticket
+        notify_ticket_created(ticket)
+        _audit_ticket_success(action, actor=user, ticket=ticket)
+        return ticket
+    except TicketWorkflowError:
+        _audit_ticket_failed(action, actor=user)
+        raise
+    except ValueError:
+        _audit_ticket_failed(action, actor=user)
+        raise
 
 
 def _lock_ticket(ticket_id):
@@ -406,135 +461,162 @@ def _record_assignment(*, ticket, actor, to_user, action, comment=""):
 @transaction.atomic
 def pickup_ticket(*, ticket_id, actor):
     """Claim an unassigned OPEN ticket → IN_PROGRESS (row-locked)."""
-    _require_support_actor(actor)
-    ticket = _lock_ticket(ticket_id)
+    action = "pickup"
+    _audit_ticket_attempt(action, actor=actor, ticket_id=ticket_id)
+    try:
+        _require_support_actor(actor)
+        ticket = _lock_ticket(ticket_id)
 
-    if ticket.status in (
-        SupportTicket.Status.CLOSED,
-        SupportTicket.Status.REFERRED_BACK,
-    ):
-        raise TicketWorkflowError("Cannot pick up a closed or referred-back ticket.")
+        if ticket.status in (
+            SupportTicket.Status.CLOSED,
+            SupportTicket.Status.REFERRED_BACK,
+        ):
+            raise TicketWorkflowError("Cannot pick up a closed or referred-back ticket.")
 
-    if ticket.status == SupportTicket.Status.RESOLVED:
-        raise TicketWorkflowError("Resolved tickets cannot be picked up.")
+        if ticket.status == SupportTicket.Status.RESOLVED:
+            raise TicketWorkflowError("Resolved tickets cannot be picked up.")
 
-    if ticket.current_assignee_id:
-        if str(ticket.current_assignee_id) == str(actor.id):
+        if ticket.current_assignee_id:
+            if str(ticket.current_assignee_id) == str(actor.id):
+                raise TicketWorkflowError(
+                    "You already own this ticket.",
+                    http_status=409,
+                    code="already_owned",
+                )
             raise TicketWorkflowError(
-                "You already own this ticket.",
+                "Ticket is already assigned to another agent.",
                 http_status=409,
-                code="already_owned",
+                code="already_assigned",
             )
-        raise TicketWorkflowError(
-            "Ticket is already assigned to another agent.",
-            http_status=409,
-            code="already_assigned",
+
+        if ticket.status not in (
+            SupportTicket.Status.OPEN,
+            SupportTicket.Status.IN_PROGRESS,
+        ):
+            raise TicketWorkflowError(f"Cannot pick up ticket in status {ticket.status}.")
+
+        old_status = ticket.status
+        old_assignee = ticket.current_assignee_id
+        ticket.current_assignee = actor
+        _enter_status(ticket, SupportTicket.Status.IN_PROGRESS)
+        ticket.save(
+            update_fields=["current_assignee", "status", "status_entered_at", "updated_on"]
         )
 
-    if ticket.status not in (SupportTicket.Status.OPEN, SupportTicket.Status.IN_PROGRESS):
-        raise TicketWorkflowError(f"Cannot pick up ticket in status {ticket.status}.")
+        _record_assignment(
+            ticket=ticket,
+            actor=actor,
+            to_user=actor,
+            action=TicketAssignment.Action.PICKUP,
+        )
+        log_activity(
+            ticket=ticket,
+            actor=actor,
+            action="PICKED_UP",
+            old_value=old_status,
+            new_value=SupportTicket.Status.IN_PROGRESS,
+            comment="Ticket picked up",
+            metadata={
+                "from_assignee": str(old_assignee) if old_assignee else None,
+                "to_assignee": str(actor.id),
+            },
+            is_public=True,
+        )
+        from .notifications import notify_ticket_assigned
 
-    old_status = ticket.status
-    old_assignee = ticket.current_assignee_id
-    ticket.current_assignee = actor
-    _enter_status(ticket, SupportTicket.Status.IN_PROGRESS)
-    ticket.save(
-        update_fields=["current_assignee", "status", "status_entered_at", "updated_on"]
-    )
-
-    _record_assignment(
-        ticket=ticket,
-        actor=actor,
-        to_user=actor,
-        action=TicketAssignment.Action.PICKUP,
-    )
-    log_activity(
-        ticket=ticket,
-        actor=actor,
-        action="PICKED_UP",
-        old_value=old_status,
-        new_value=SupportTicket.Status.IN_PROGRESS,
-        comment="Ticket picked up",
-        metadata={
-            "from_assignee": str(old_assignee) if old_assignee else None,
-            "to_assignee": str(actor.id),
-        },
-        is_public=True,
-    )
-    from .notifications import notify_ticket_assigned
-
-    notify_ticket_assigned(ticket, actor=actor)
-    return ticket
+        notify_ticket_assigned(ticket, actor=actor)
+        _audit_ticket_success(action, actor=actor, ticket=ticket)
+        return ticket
+    except TicketWorkflowError as exc:
+        status_now = None
+        if "ticket" in locals():
+            status_now = getattr(ticket, "status", None)
+        _audit_ticket_failed(
+            action, actor=actor, ticket_id=ticket_id, status=status_now
+        )
+        raise exc
 
 
 @transaction.atomic
 def assign_ticket(*, ticket_id, actor, assignee_id, comment=""):
     """Assign/reassign to a SUPPORT user. OPEN → IN_PROGRESS when first assigned."""
-    _require_support_actor(actor)
-    ticket = _lock_ticket(ticket_id)
-    assignee = _get_support_assignee(assignee_id)
-    # Unassigned OPEN (and other unassigned active tickets): any support may assign.
-    # Once assigned, only the current assignee or Super Admin may reassign — any support user, no tier rules.
-    assert_viewer_may_mutate(ticket, actor)
+    audit_action = "assign"
+    _audit_ticket_attempt(audit_action, actor=actor, ticket_id=ticket_id)
+    try:
+        _require_support_actor(actor)
+        ticket = _lock_ticket(ticket_id)
+        assignee = _get_support_assignee(assignee_id)
+        # Unassigned OPEN (and other unassigned active tickets): any support may assign.
+        # Once assigned, only the current assignee or Super Admin may reassign — any support user, no tier rules.
+        assert_viewer_may_mutate(ticket, actor)
 
-    if ticket.status in (
-        SupportTicket.Status.CLOSED,
-        SupportTicket.Status.REFERRED_BACK,
-        SupportTicket.Status.RESOLVED,
-    ):
-        raise TicketWorkflowError(f"Cannot assign a ticket in status {ticket.status}.")
+        if ticket.status in (
+            SupportTicket.Status.CLOSED,
+            SupportTicket.Status.REFERRED_BACK,
+            SupportTicket.Status.RESOLVED,
+        ):
+            raise TicketWorkflowError(f"Cannot assign a ticket in status {ticket.status}.")
 
-    if str(ticket.current_assignee_id or "") == str(assignee.id):
-        raise TicketWorkflowError(
-            "Ticket is already assigned to this user.",
-            http_status=409,
-            code="already_assigned",
+        if str(ticket.current_assignee_id or "") == str(assignee.id):
+            raise TicketWorkflowError(
+                "Ticket is already assigned to this user.",
+                http_status=409,
+                code="already_assigned",
+            )
+
+        old_status = ticket.status
+        old_assignee = ticket.current_assignee
+        had_assignee = bool(ticket.current_assignee_id)
+        action = (
+            TicketAssignment.Action.REASSIGN
+            if had_assignee
+            else TicketAssignment.Action.ASSIGN
+        )
+        comment = (comment or "").strip()
+        if had_assignee and not comment:
+            raise TicketWorkflowError("A comment is required when reassigning a ticket.")
+
+        ticket.current_assignee = assignee
+        if ticket.status == SupportTicket.Status.OPEN:
+            _enter_status(ticket, SupportTicket.Status.IN_PROGRESS)
+        ticket.save(
+            update_fields=["current_assignee", "status", "status_entered_at", "updated_on"]
         )
 
-    old_status = ticket.status
-    old_assignee = ticket.current_assignee
-    had_assignee = bool(ticket.current_assignee_id)
-    action = (
-        TicketAssignment.Action.REASSIGN
-        if had_assignee
-        else TicketAssignment.Action.ASSIGN
-    )
-    comment = (comment or "").strip()
-    if had_assignee and not comment:
-        raise TicketWorkflowError("A comment is required when reassigning a ticket.")
+        _record_assignment(
+            ticket=ticket,
+            actor=actor,
+            to_user=assignee,
+            action=action,
+            comment=comment,
+        )
+        log_activity(
+            ticket=ticket,
+            actor=actor,
+            action="ASSIGNED" if action == TicketAssignment.Action.ASSIGN else "REASSIGNED",
+            old_value=old_status,
+            new_value=ticket.status,
+            comment=comment or f"Assigned to {assignee.name or assignee.email}",
+            metadata={
+                "from_assignee": str(old_assignee.id) if old_assignee else None,
+                "to_assignee": str(assignee.id),
+                "assignment_action": action,
+            },
+            is_public=True,
+        )
+        from .notifications import notify_ticket_assigned
 
-    ticket.current_assignee = assignee
-    if ticket.status == SupportTicket.Status.OPEN:
-        _enter_status(ticket, SupportTicket.Status.IN_PROGRESS)
-    ticket.save(
-        update_fields=["current_assignee", "status", "status_entered_at", "updated_on"]
-    )
-
-    _record_assignment(
-        ticket=ticket,
-        actor=actor,
-        to_user=assignee,
-        action=action,
-        comment=comment,
-    )
-    log_activity(
-        ticket=ticket,
-        actor=actor,
-        action="ASSIGNED" if action == TicketAssignment.Action.ASSIGN else "REASSIGNED",
-        old_value=old_status,
-        new_value=ticket.status,
-        comment=comment or f"Assigned to {assignee.name or assignee.email}",
-        metadata={
-            "from_assignee": str(old_assignee.id) if old_assignee else None,
-            "to_assignee": str(assignee.id),
-            "assignment_action": action,
-        },
-        is_public=True,
-    )
-    from .notifications import notify_ticket_assigned
-
-    notify_ticket_assigned(ticket, actor=actor)
-    return ticket
+        notify_ticket_assigned(ticket, actor=actor)
+        _audit_ticket_success(audit_action, actor=actor, ticket=ticket)
+        return ticket
+    except TicketWorkflowError as exc:
+        status_now = None
+        if "ticket" in locals():
+            status_now = getattr(ticket, "status", None)
+        _audit_ticket_failed(
+            audit_action, actor=actor, ticket_id=ticket_id, status=status_now
+        )
+        raise exc
 
 
 @transaction.atomic
@@ -559,72 +641,84 @@ def refer_back_ticket(*, ticket_id, actor, reason):
     Reason is required and visible to the creator. current_assignee is cleared;
     TicketAssignment rows and activity history are kept (a REFER_BACK hop is appended).
     """
-    _require_support_actor(actor)
-    ticket = _lock_ticket(ticket_id)
-    reason = (reason or "").strip()
-    if not reason:
-        raise TicketWorkflowError(
-            "A reason is required to refer a ticket back.",
-            code="reason_required",
+    action = "refer_back"
+    _audit_ticket_attempt(action, actor=actor, ticket_id=ticket_id)
+    try:
+        _require_support_actor(actor)
+        ticket = _lock_ticket(ticket_id)
+        reason = (reason or "").strip()
+        if not reason:
+            raise TicketWorkflowError(
+                "A reason is required to refer a ticket back.",
+                code="reason_required",
+            )
+
+        if ticket.status not in (
+            SupportTicket.Status.OPEN,
+            SupportTicket.Status.IN_PROGRESS,
+        ):
+            raise TicketWorkflowError(
+                f"Only OPEN or IN_PROGRESS tickets can be referred back (current: {ticket.status})."
+            )
+
+        assert_viewer_may_mutate(ticket, actor)
+
+        old_status = ticket.status
+        old_assignee = ticket.current_assignee
+        now = timezone.now()
+        _record_assignment(
+            ticket=ticket,
+            actor=actor,
+            to_user=None,
+            action=TicketAssignment.Action.REFER_BACK,
+            comment=reason,
+        )
+        _enter_status(ticket, SupportTicket.Status.REFERRED_BACK, now=now)
+        ticket.current_assignee = None
+        ticket.referred_back_reason = reason
+        ticket.invalidation_reason = reason
+        ticket.referred_back_at = now
+        ticket.auto_closed = False
+        ticket.save(
+            update_fields=[
+                "status",
+                "status_entered_at",
+                "current_assignee",
+                "referred_back_reason",
+                "invalidation_reason",
+                "referred_back_at",
+                "auto_closed",
+                "updated_on",
+            ]
         )
 
-    if ticket.status not in (
-        SupportTicket.Status.OPEN,
-        SupportTicket.Status.IN_PROGRESS,
-    ):
-        raise TicketWorkflowError(
-            f"Only OPEN or IN_PROGRESS tickets can be referred back (current: {ticket.status})."
+        log_activity(
+            ticket=ticket,
+            actor=actor,
+            action="REFERRED_BACK",
+            old_value=old_status,
+            new_value=SupportTicket.Status.REFERRED_BACK,
+            comment=reason,
+            metadata={
+                "reason": reason,
+                "from_assignee": str(old_assignee.id) if old_assignee else None,
+                "cleared_assignee": True,
+            },
+            is_public=True,
         )
+        from .notifications import notify_ticket_referred_back
 
-    assert_viewer_may_mutate(ticket, actor)
-
-    old_status = ticket.status
-    old_assignee = ticket.current_assignee
-    now = timezone.now()
-    _record_assignment(
-        ticket=ticket,
-        actor=actor,
-        to_user=None,
-        action=TicketAssignment.Action.REFER_BACK,
-        comment=reason,
-    )
-    _enter_status(ticket, SupportTicket.Status.REFERRED_BACK, now=now)
-    ticket.current_assignee = None
-    ticket.referred_back_reason = reason
-    ticket.invalidation_reason = reason
-    ticket.referred_back_at = now
-    ticket.auto_closed = False
-    ticket.save(
-        update_fields=[
-            "status",
-            "status_entered_at",
-            "current_assignee",
-            "referred_back_reason",
-            "invalidation_reason",
-            "referred_back_at",
-            "auto_closed",
-            "updated_on",
-        ]
-    )
-
-    log_activity(
-        ticket=ticket,
-        actor=actor,
-        action="REFERRED_BACK",
-        old_value=old_status,
-        new_value=SupportTicket.Status.REFERRED_BACK,
-        comment=reason,
-        metadata={
-            "reason": reason,
-            "from_assignee": str(old_assignee.id) if old_assignee else None,
-            "cleared_assignee": True,
-        },
-        is_public=True,
-    )
-    from .notifications import notify_ticket_referred_back
-
-    notify_ticket_referred_back(ticket)
-    return ticket
+        notify_ticket_referred_back(ticket)
+        _audit_ticket_success(action, actor=actor, ticket=ticket)
+        return ticket
+    except TicketWorkflowError as exc:
+        status_now = None
+        if "ticket" in locals():
+            status_now = getattr(ticket, "status", None)
+        _audit_ticket_failed(
+            action, actor=actor, ticket_id=ticket_id, status=status_now
+        )
+        raise exc
 
 
 def invalidate_ticket(*, ticket_id, actor, reason):
@@ -635,50 +729,62 @@ def invalidate_ticket(*, ticket_id, actor, reason):
 @transaction.atomic
 def resolve_ticket(*, ticket_id, actor, summary):
     """IN_PROGRESS → RESOLVED with resolution summary."""
-    _require_support_actor(actor)
-    ticket = _lock_ticket(ticket_id)
-    summary = (summary or "").strip()
-    if not summary:
-        raise TicketWorkflowError("Resolution summary is required.")
+    action = "resolve"
+    _audit_ticket_attempt(action, actor=actor, ticket_id=ticket_id)
+    try:
+        _require_support_actor(actor)
+        ticket = _lock_ticket(ticket_id)
+        summary = (summary or "").strip()
+        if not summary:
+            raise TicketWorkflowError("Resolution summary is required.")
 
-    if ticket.status != SupportTicket.Status.IN_PROGRESS:
-        raise TicketWorkflowError(
-            f"Only IN_PROGRESS tickets can be resolved (current: {ticket.status})."
+        if ticket.status != SupportTicket.Status.IN_PROGRESS:
+            raise TicketWorkflowError(
+                f"Only IN_PROGRESS tickets can be resolved (current: {ticket.status})."
+            )
+
+        assert_viewer_may_mutate(ticket, actor)
+
+        old_status = ticket.status
+        now = timezone.now()
+        _enter_status(ticket, SupportTicket.Status.RESOLVED, now=now)
+        ticket.resolution_summary = summary
+        ticket.resolved_at = now
+        ticket.auto_closed = False
+        ticket.save(
+            update_fields=[
+                "status",
+                "status_entered_at",
+                "resolution_summary",
+                "resolved_at",
+                "auto_closed",
+                "updated_on",
+            ]
         )
 
-    assert_viewer_may_mutate(ticket, actor)
+        log_activity(
+            ticket=ticket,
+            actor=actor,
+            action="RESOLVED",
+            old_value=old_status,
+            new_value=SupportTicket.Status.RESOLVED,
+            comment=summary,
+            metadata={"summary": summary},
+            is_public=True,
+        )
+        from .notifications import notify_ticket_resolved
 
-    old_status = ticket.status
-    now = timezone.now()
-    _enter_status(ticket, SupportTicket.Status.RESOLVED, now=now)
-    ticket.resolution_summary = summary
-    ticket.resolved_at = now
-    ticket.auto_closed = False
-    ticket.save(
-        update_fields=[
-            "status",
-            "status_entered_at",
-            "resolution_summary",
-            "resolved_at",
-            "auto_closed",
-            "updated_on",
-        ]
-    )
-
-    log_activity(
-        ticket=ticket,
-        actor=actor,
-        action="RESOLVED",
-        old_value=old_status,
-        new_value=SupportTicket.Status.RESOLVED,
-        comment=summary,
-        metadata={"summary": summary},
-        is_public=True,
-    )
-    from .notifications import notify_ticket_resolved
-
-    notify_ticket_resolved(ticket)
-    return ticket
+        notify_ticket_resolved(ticket)
+        _audit_ticket_success(action, actor=actor, ticket=ticket)
+        return ticket
+    except TicketWorkflowError as exc:
+        status_now = None
+        if "ticket" in locals():
+            status_now = getattr(ticket, "status", None)
+        _audit_ticket_failed(
+            action, actor=actor, ticket_id=ticket_id, status=status_now
+        )
+        raise exc
 
 
 def viewer_can_close(user, ticket):
@@ -716,71 +822,83 @@ def close_ticket(
     Optional proof/evidence media is attached in the same transaction.
     Manual close sets auto_closed False. Celery auto-close does not use this path.
     """
-    ticket = _lock_ticket(ticket_id)
-    closable = (
-        SupportTicket.Status.RESOLVED,
-        SupportTicket.Status.REFERRED_BACK,
-    )
-    if ticket.status not in closable:
-        raise TicketWorkflowError(
-            f"Only RESOLVED or REFERRED_BACK tickets can be closed (current: {ticket.status})."
+    action = "close"
+    _audit_ticket_attempt(action, actor=actor, ticket_id=ticket_id)
+    try:
+        ticket = _lock_ticket(ticket_id)
+        closable = (
+            SupportTicket.Status.RESOLVED,
+            SupportTicket.Status.REFERRED_BACK,
         )
-    if not viewer_can_close(actor, ticket):
-        raise TicketWorkflowError(
-            "Only the ticket creator or a support user can close this ticket.",
-            http_status=403,
-            code="forbidden",
+        if ticket.status not in closable:
+            raise TicketWorkflowError(
+                f"Only RESOLVED or REFERRED_BACK tickets can be closed (current: {ticket.status})."
+            )
+        if not viewer_can_close(actor, ticket):
+            raise TicketWorkflowError(
+                "Only the ticket creator or a support user can close this ticket.",
+                http_status=403,
+                code="forbidden",
+            )
+
+        media_items = _normalize_media_uploads(
+            uploaded_files=uploaded_files, uploaded_file=uploaded_file
+        )
+        for uploaded, preferred_kind in media_items:
+            kind = infer_attachment_kind(uploaded, preferred_kind)
+            _validate_attachment_file(uploaded, expected_kind=kind)
+
+        attached_ids = []
+        for uploaded, preferred_kind in media_items:
+            kind = infer_attachment_kind(uploaded, preferred_kind)
+            att = _attach_file_to_ticket(
+                ticket=ticket,
+                actor=actor,
+                uploaded_file=uploaded,
+                kind=kind,
+                purpose=TicketAttachment.Purpose.CLOSE,
+                notify=False,
+            )
+            attached_ids.append(str(att.id))
+
+        old_status = ticket.status
+        now = timezone.now()
+        _enter_status(ticket, SupportTicket.Status.CLOSED, now=now)
+        ticket.closed_at = now
+        ticket.auto_closed = False
+        ticket.save(
+            update_fields=[
+                "status",
+                "status_entered_at",
+                "closed_at",
+                "auto_closed",
+                "updated_on",
+            ]
         )
 
-    media_items = _normalize_media_uploads(
-        uploaded_files=uploaded_files, uploaded_file=uploaded_file
-    )
-    for uploaded, preferred_kind in media_items:
-        kind = infer_attachment_kind(uploaded, preferred_kind)
-        _validate_attachment_file(uploaded, expected_kind=kind)
-
-    attached_ids = []
-    for uploaded, preferred_kind in media_items:
-        kind = infer_attachment_kind(uploaded, preferred_kind)
-        att = _attach_file_to_ticket(
+        log_activity(
             ticket=ticket,
             actor=actor,
-            uploaded_file=uploaded,
-            kind=kind,
-            purpose=TicketAttachment.Purpose.CLOSE,
-            notify=False,
+            action="CLOSED",
+            old_value=old_status,
+            new_value=SupportTicket.Status.CLOSED,
+            comment=(comment or "").strip() or "Ticket closed",
+            metadata={"close_attachment_ids": attached_ids} if attached_ids else {},
+            is_public=True,
         )
-        attached_ids.append(str(att.id))
+        from .notifications import notify_ticket_closed
 
-    old_status = ticket.status
-    now = timezone.now()
-    _enter_status(ticket, SupportTicket.Status.CLOSED, now=now)
-    ticket.closed_at = now
-    ticket.auto_closed = False
-    ticket.save(
-        update_fields=[
-            "status",
-            "status_entered_at",
-            "closed_at",
-            "auto_closed",
-            "updated_on",
-        ]
-    )
-
-    log_activity(
-        ticket=ticket,
-        actor=actor,
-        action="CLOSED",
-        old_value=old_status,
-        new_value=SupportTicket.Status.CLOSED,
-        comment=(comment or "").strip() or "Ticket closed",
-        metadata={"close_attachment_ids": attached_ids} if attached_ids else {},
-        is_public=True,
-    )
-    from .notifications import notify_ticket_closed
-
-    notify_ticket_closed(ticket, actor=actor)
-    return ticket
+        notify_ticket_closed(ticket, actor=actor)
+        _audit_ticket_success(action, actor=actor, ticket=ticket)
+        return ticket
+    except TicketWorkflowError as exc:
+        status_now = None
+        if "ticket" in locals():
+            status_now = getattr(ticket, "status", None)
+        _audit_ticket_failed(
+            action, actor=actor, ticket_id=ticket_id, status=status_now
+        )
+        raise exc
 
 
 @transaction.atomic
@@ -793,130 +911,142 @@ def reopen_ticket(*, ticket_id, actor, comment="", target_status=None):
       CLOSED requires a comment. Optional target_status OPEN|IN_PROGRESS.
     Re-entering a later RESOLVED / REFERRED_BACK state restarts status_entered_at.
     """
-    ticket = _lock_ticket(ticket_id)
-    is_creator = _is_creator(actor, ticket)
-    support_actor = is_support_console_user(actor)
-    note = (comment or "").strip()
-    old_status = ticket.status
+    action = "reopen"
+    _audit_ticket_attempt(action, actor=actor, ticket_id=ticket_id)
+    try:
+        ticket = _lock_ticket(ticket_id)
+        is_creator = _is_creator(actor, ticket)
+        support_actor = is_support_console_user(actor)
+        note = (comment or "").strip()
+        old_status = ticket.status
 
-    creator_may = is_creator and old_status in (
-        SupportTicket.Status.RESOLVED,
-        SupportTicket.Status.REFERRED_BACK,
-    )
-    support_may = support_actor and old_status in (
-        SupportTicket.Status.RESOLVED,
-        SupportTicket.Status.REFERRED_BACK,
-        SupportTicket.Status.CLOSED,
-    )
-
-    if old_status == SupportTicket.Status.CLOSED and is_creator and not support_actor:
-        raise TicketWorkflowError(
-            "Closed tickets can only be reopened by SUPPORT or Super Admin.",
-            http_status=400,
-            code="cannot_reopen_closed",
+        creator_may = is_creator and old_status in (
+            SupportTicket.Status.RESOLVED,
+            SupportTicket.Status.REFERRED_BACK,
         )
-
-    if not creator_may and not support_may:
-        if old_status == SupportTicket.Status.RESOLVED:
-            raise TicketWorkflowError(
-                "Only the ticket creator or SUPPORT can reopen a resolved ticket.",
-                http_status=403,
-                code="forbidden",
-            )
-        if old_status in (
+        support_may = support_actor and old_status in (
+            SupportTicket.Status.RESOLVED,
             SupportTicket.Status.REFERRED_BACK,
             SupportTicket.Status.CLOSED,
+        )
+
+        if old_status == SupportTicket.Status.CLOSED and is_creator and not support_actor:
+            raise TicketWorkflowError(
+                "Closed tickets can only be reopened by SUPPORT or Super Admin.",
+                http_status=400,
+                code="cannot_reopen_closed",
+            )
+
+        if not creator_may and not support_may:
+            if old_status == SupportTicket.Status.RESOLVED:
+                raise TicketWorkflowError(
+                    "Only the ticket creator or SUPPORT can reopen a resolved ticket.",
+                    http_status=403,
+                    code="forbidden",
+                )
+            if old_status in (
+                SupportTicket.Status.REFERRED_BACK,
+                SupportTicket.Status.CLOSED,
+            ):
+                raise TicketWorkflowError(
+                    "You cannot reopen this ticket.",
+                    http_status=403,
+                    code="forbidden",
+                )
+            raise TicketWorkflowError(
+                "Only RESOLVED, REFERRED_BACK, or CLOSED tickets can be reopened "
+                f"(current: {old_status}).",
+                code="invalid_status",
+            )
+
+        if support_may and not creator_may:
+            assert_viewer_may_mutate(ticket, actor)
+
+        if old_status == SupportTicket.Status.CLOSED and support_actor and not note:
+            raise TicketWorkflowError(
+                "A comment is required when reopening a CLOSED ticket.",
+                code="comment_required",
+            )
+        if not note:
+            note = (
+                "Ticket reopened by support"
+                if support_actor and not is_creator
+                else "Ticket reopened by creator"
+            )
+
+        allowed_targets = {
+            SupportTicket.Status.OPEN,
+            SupportTicket.Status.IN_PROGRESS,
+        }
+        requested = (target_status or "").strip().upper() or None
+        if requested and support_actor:
+            if requested not in allowed_targets:
+                raise TicketWorkflowError(
+                    "target_status must be OPEN or IN_PROGRESS.",
+                    code="invalid_target_status",
+                )
+            new_status = requested
+        else:
+            new_status = (
+                SupportTicket.Status.IN_PROGRESS
+                if ticket.current_assignee_id
+                else SupportTicket.Status.OPEN
+            )
+
+        assignee_changed = False
+        if (
+            new_status == SupportTicket.Status.IN_PROGRESS
+            and not ticket.current_assignee_id
+            and support_actor
         ):
-            raise TicketWorkflowError(
-                "You cannot reopen this ticket.",
-                http_status=403,
-                code="forbidden",
-            )
-        raise TicketWorkflowError(
-            "Only RESOLVED, REFERRED_BACK, or CLOSED tickets can be reopened "
-            f"(current: {old_status}).",
-            code="invalid_status",
+            # Reopen into active ownership when SUPPORT asks for IN_PROGRESS unassigned.
+            ticket.current_assignee = actor
+            assignee_changed = True
+
+        update_fields = [
+            "status",
+            "status_entered_at",
+            "resolved_at",
+            "auto_closed",
+            "updated_on",
+        ]
+        _enter_status(ticket, new_status)
+        ticket.resolved_at = None
+        ticket.auto_closed = False
+        if old_status == SupportTicket.Status.CLOSED:
+            ticket.closed_at = None
+            update_fields.append("closed_at")
+        if assignee_changed:
+            update_fields.append("current_assignee")
+        ticket.save(update_fields=update_fields)
+
+        log_activity(
+            ticket=ticket,
+            actor=actor,
+            action="REOPENED",
+            old_value=old_status,
+            new_value=new_status,
+            comment=note,
+            metadata={
+                "reopened_by": str(actor.id),
+                "from_status": old_status,
+                "support_reopen": bool(support_actor and not is_creator),
+            },
+            is_public=True,
         )
+        from .notifications import notify_ticket_reopened
 
-    if support_may and not creator_may:
-        assert_viewer_may_mutate(ticket, actor)
-
-    if old_status == SupportTicket.Status.CLOSED and support_actor and not note:
-        raise TicketWorkflowError(
-            "A comment is required when reopening a CLOSED ticket.",
-            code="comment_required",
+        notify_ticket_reopened(ticket, actor=actor, comment=note)
+        _audit_ticket_success(action, actor=actor, ticket=ticket)
+        return ticket
+    except TicketWorkflowError as exc:
+        status_now = None
+        if "ticket" in locals():
+            status_now = getattr(ticket, "status", None)
+        _audit_ticket_failed(
+            action, actor=actor, ticket_id=ticket_id, status=status_now
         )
-    if not note:
-        note = (
-            "Ticket reopened by support"
-            if support_actor and not is_creator
-            else "Ticket reopened by creator"
-        )
-
-    allowed_targets = {
-        SupportTicket.Status.OPEN,
-        SupportTicket.Status.IN_PROGRESS,
-    }
-    requested = (target_status or "").strip().upper() or None
-    if requested and support_actor:
-        if requested not in allowed_targets:
-            raise TicketWorkflowError(
-                "target_status must be OPEN or IN_PROGRESS.",
-                code="invalid_target_status",
-            )
-        new_status = requested
-    else:
-        new_status = (
-            SupportTicket.Status.IN_PROGRESS
-            if ticket.current_assignee_id
-            else SupportTicket.Status.OPEN
-        )
-
-    assignee_changed = False
-    if (
-        new_status == SupportTicket.Status.IN_PROGRESS
-        and not ticket.current_assignee_id
-        and support_actor
-    ):
-        # Reopen into active ownership when SUPPORT asks for IN_PROGRESS unassigned.
-        ticket.current_assignee = actor
-        assignee_changed = True
-
-    update_fields = [
-        "status",
-        "status_entered_at",
-        "resolved_at",
-        "auto_closed",
-        "updated_on",
-    ]
-    _enter_status(ticket, new_status)
-    ticket.resolved_at = None
-    ticket.auto_closed = False
-    if old_status == SupportTicket.Status.CLOSED:
-        ticket.closed_at = None
-        update_fields.append("closed_at")
-    if assignee_changed:
-        update_fields.append("current_assignee")
-    ticket.save(update_fields=update_fields)
-
-    log_activity(
-        ticket=ticket,
-        actor=actor,
-        action="REOPENED",
-        old_value=old_status,
-        new_value=new_status,
-        comment=note,
-        metadata={
-            "reopened_by": str(actor.id),
-            "from_status": old_status,
-            "support_reopen": bool(support_actor and not is_creator),
-        },
-        is_public=True,
-    )
-    from .notifications import notify_ticket_reopened
-
-    notify_ticket_reopened(ticket, actor=actor, comment=note)
-    return ticket
+        raise exc
 
 
 def build_dashboard_metrics(*, actor, organisation_id=None, site_id=None):

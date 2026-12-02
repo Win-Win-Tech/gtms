@@ -10,6 +10,12 @@ from datetime import datetime, time
 import logging
 from .models import CheckIn, CheckInChecklistAnswer
 from .serializers import CheckInSerializer
+from .audit_helpers import (
+    audit_checkin_attempt,
+    audit_checkin_failed,
+    audit_checkin_success,
+    scan_ids_from_request,
+)
 from scheduler.models import Assignment, Checkpoint, Shift, SiteSetting, ChecklistTemplate, ChecklistItem
 from django.utils.timezone import make_aware
 import pytz
@@ -223,6 +229,10 @@ class CheckInViewSet(viewsets.ModelViewSet):
 
     def create(self, request, *args, **kwargs):
         logger.info("========== [SCAN_CHECKPOINT_API] START ==========")
+        action = "scan"
+        actor = request.user
+        audit_ids = scan_ids_from_request(getattr(request, "data", None), actor=actor)
+        audit_checkin_attempt(action, actor=actor, **audit_ids)
 
         try:
             logger.info("[SCAN_CHECKPOINT_API] API HIT")
@@ -241,6 +251,7 @@ class CheckInViewSet(viewsets.ModelViewSet):
             latitude = data.get('latitude')
             longitude = data.get('longitude')
             qr_data = data.get('data')
+            audit_ids = scan_ids_from_request(data, actor=actor)
 
             logger.info(
                 "[SCAN_CHECKPOINT_API] Params received → "
@@ -269,6 +280,7 @@ class CheckInViewSet(viewsets.ModelViewSet):
                 logger.info(f"[SCAN_CHECKPOINT_API] Guard FOUND → id={guard.id}")
             except User.DoesNotExist:
                 logger.error(f"[SCAN_CHECKPOINT_API] Guard NOT FOUND → id={guard_id}")
+                audit_checkin_failed(action, actor=actor, reason="invalid guard", **audit_ids)
                 return Response({"error": "Invalid guard ID"}, status=status.HTTP_400_BAD_REQUEST)
             
             # -------- ASSIGNMENT VALIDATION --------
@@ -288,8 +300,11 @@ class CheckInViewSet(viewsets.ModelViewSet):
             if assignment:
                 logger.info(f"[SCAN_CHECKPOINT_API] Assignment FOUND → id={assignment.id}")
                 logger.info(f"[SCAN_CHECKPOINT_API] Assignment checkpoints → {assignment.checkpoints}")
+                if getattr(assignment, "location_id", None):
+                    audit_ids["site_id"] = assignment.location_id
             else:
                 logger.error("[SCAN_CHECKPOINT_API] Assignment NOT FOUND")
+                audit_checkin_failed(action, actor=actor, reason="no matching assignment", **audit_ids)
                 return Response(
                     {"error": "No matching assignment found for guard, shift, and checkpoint"},
                     status=status.HTTP_403_FORBIDDEN
@@ -301,6 +316,7 @@ class CheckInViewSet(viewsets.ModelViewSet):
 
             if not checkpoint:
                 logger.error(f"[SCAN_CHECKPOINT_API] Checkpoint NOT FOUND → id={checkpoint_id}")
+                audit_checkin_failed(action, actor=actor, reason="checkpoint not found", **audit_ids)
                 return Response({"error": "Checkpoint not found"}, status=status.HTTP_400_BAD_REQUEST)
             
             logger.info(
@@ -310,6 +326,7 @@ class CheckInViewSet(viewsets.ModelViewSet):
             
             if qr_data != checkpoint.data:
                 logger.error("[SCAN_CHECKPOINT_API] QR DATA MISMATCH")
+                audit_checkin_failed(action, actor=actor, reason="qr mismatch", **audit_ids)
                 return Response(
                     {"detail": "Check-in not allowed. QR code mismatch."},
                     status=status.HTTP_400_BAD_REQUEST
@@ -336,6 +353,7 @@ class CheckInViewSet(viewsets.ModelViewSet):
 
             if distance > allowed_distance:
                 logger.error("[SCAN_CHECKPOINT_API] Distance validation FAILED")
+                audit_checkin_failed(action, actor=actor, reason="too far", **audit_ids)
                 return Response(
                     {"error": f"Check-in location is too far from checkpoint ({int(distance)}m)"},
                     status=status.HTTP_403_FORBIDDEN
@@ -350,6 +368,7 @@ class CheckInViewSet(viewsets.ModelViewSet):
 
             if not shift:
                 logger.error(f"[SCAN_CHECKPOINT_API] Shift NOT FOUND → shift_id={shift_id}")
+                audit_checkin_failed(action, actor=actor, reason="shift not found", **audit_ids)
                 return Response({"error": "Shift not found"}, status=status.HTTP_400_BAD_REQUEST)
 
             logger.info(
@@ -439,6 +458,7 @@ class CheckInViewSet(viewsets.ModelViewSet):
 
             if delayed:
                 logger.error("[SCAN_CHECKPOINT_API] Check-in DELAYED")
+                audit_checkin_failed(action, actor=actor, reason="delayed", **audit_ids)
                 return Response(
                     {"error": "Check-in not allowed. Delayed."},
                     status=status.HTTP_400_BAD_REQUEST
@@ -460,11 +480,13 @@ class CheckInViewSet(viewsets.ModelViewSet):
                 f"guard_id={guard_id}, checkpoint_id={checkpoint_id}"
             )
             logger.info("========== [SCAN_CHECKPOINT_API] END ==========")
+            audit_checkin_success(action, actor=actor, **audit_ids)
 
             return Response(response_data, status=status.HTTP_201_CREATED)
 
         except Exception as e:
             logger.exception("[SCAN_CHECKPOINT_API] UNEXPECTED ERROR")
+            audit_checkin_failed(action, actor=actor, reason="unexpected error", **audit_ids)
             return Response(
                 {"error": "An unexpected error occurred during check-in."},
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR
@@ -628,11 +650,26 @@ class CheckInViewSet(viewsets.ModelViewSet):
         return requires_checklist + template + items + scan_context (no CheckIn created).
         Otherwise create CheckIn with has_checklist=False and return success.
         """
+        action = "scan_v2"
+        actor = request.user
+        audit_ids = scan_ids_from_request(getattr(request, "data", None), actor=actor)
+        audit_checkin_attempt(action, actor=actor, **audit_ids)
+
         err, ctx = self._validate_scan_request(request)
         if err is not None:
+            audit_checkin_failed(action, actor=actor, reason="validation", **audit_ids)
             return err
 
+        audit_ids.update({
+            "user_id": getattr(ctx["guard"], "id", audit_ids.get("user_id")),
+            "assignment_id": getattr(ctx["assignment"], "id", audit_ids.get("assignment_id")),
+            "checkpoint_id": getattr(ctx["checkpoint"], "id", audit_ids.get("checkpoint_id")),
+            "shift_id": getattr(ctx["shift"], "id", audit_ids.get("shift_id")),
+            "site_id": getattr(ctx["assignment"], "location_id", None),
+        })
+
         if ctx["delayed"]:
+            audit_checkin_failed(action, actor=actor, reason="delayed", **audit_ids)
             return Response(
                 {"error": "Check-in not allowed. Delayed."},
                 status=status.HTTP_400_BAD_REQUEST
@@ -646,6 +683,9 @@ class CheckInViewSet(viewsets.ModelViewSet):
                 id=checklist_template_id, is_deleted=False
             ).first()
             if not template:
+                audit_checkin_failed(
+                    action, actor=actor, reason="checklist template not found", **audit_ids
+                )
                 return Response(
                     {"error": "Checklist template not found"},
                     status=status.HTTP_400_BAD_REQUEST
@@ -660,6 +700,7 @@ class CheckInViewSet(viewsets.ModelViewSet):
                     except ChecklistItem.DoesNotExist:
                         pass
                 items.append(item)
+            audit_checkin_success(action, actor=actor, **audit_ids)
             return Response({
                 "requires_checklist": True,
                 "checklist_template_id": str(template.id),
@@ -692,6 +733,7 @@ class CheckInViewSet(viewsets.ModelViewSet):
             "success": True,
             "distance_from_checkpoint_m": round(ctx["distance"], 2),
         })
+        audit_checkin_success(action, actor=actor, **audit_ids)
         return Response(response_data, status=status.HTTP_201_CREATED)
 
     @action(detail=False, methods=["post"], url_path="submit_checklist_v2")
@@ -701,17 +743,26 @@ class CheckInViewSet(viewsets.ModelViewSet):
         checklist_template_id, answers, remarks. Re-validates scan; then creates CheckIn with
         has_checklist=True and one CheckInChecklistAnswer.
         """
+        action = "submit_checklist"
+        actor = request.user
         data = request.data
+        audit_ids = scan_ids_from_request(data, actor=actor)
+        audit_checkin_attempt(action, actor=actor, **audit_ids)
+
         checklist_template_id = data.get("checklist_template_id")
         answers = data.get("answers")
         remarks = data.get("remarks", "")
 
         if not checklist_template_id:
+            audit_checkin_failed(
+                action, actor=actor, reason="missing checklist_template_id", **audit_ids
+            )
             return Response(
                 {"error": "checklist_template_id is required"},
                 status=status.HTTP_400_BAD_REQUEST
             )
         if answers is None:
+            audit_checkin_failed(action, actor=actor, reason="missing answers", **audit_ids)
             return Response(
                 {"error": "answers is required"},
                 status=status.HTTP_400_BAD_REQUEST
@@ -719,9 +770,19 @@ class CheckInViewSet(viewsets.ModelViewSet):
 
         err, ctx = self._validate_scan_request(request)
         if err is not None:
+            audit_checkin_failed(action, actor=actor, reason="validation", **audit_ids)
             return err
 
+        audit_ids.update({
+            "user_id": getattr(ctx["guard"], "id", audit_ids.get("user_id")),
+            "assignment_id": getattr(ctx["assignment"], "id", audit_ids.get("assignment_id")),
+            "checkpoint_id": getattr(ctx["checkpoint"], "id", audit_ids.get("checkpoint_id")),
+            "shift_id": getattr(ctx["shift"], "id", audit_ids.get("shift_id")),
+            "site_id": getattr(ctx["assignment"], "location_id", None),
+        })
+
         if ctx["delayed"]:
+            audit_checkin_failed(action, actor=actor, reason="delayed", **audit_ids)
             return Response(
                 {"error": "Check-in not allowed. Delayed."},
                 status=status.HTTP_400_BAD_REQUEST
@@ -731,6 +792,9 @@ class CheckInViewSet(viewsets.ModelViewSet):
             id=checklist_template_id, is_deleted=False
         ).first()
         if not template:
+            audit_checkin_failed(
+                action, actor=actor, reason="checklist template not found", **audit_ids
+            )
             return Response(
                 {"error": "Checklist template not found"},
                 status=status.HTTP_400_BAD_REQUEST
@@ -743,6 +807,9 @@ class CheckInViewSet(viewsets.ModelViewSet):
             if entry.get("checklist_item_id")
         }
         if not template_item_ids:
+            audit_checkin_failed(
+                action, actor=actor, reason="checklist template empty", **audit_ids
+            )
             return Response(
                 {"error": "Checklist template has no items"},
                 status=status.HTTP_400_BAD_REQUEST
@@ -753,17 +820,26 @@ class CheckInViewSet(viewsets.ModelViewSet):
         for entry in answers:
             item_id = entry.get("checklist_item_id")
             if not item_id:
+                audit_checkin_failed(
+                    action, actor=actor, reason="invalid answers", **audit_ids
+                )
                 return Response(
                     {"error": "Each answer must have checklist_item_id"},
                     status=status.HTTP_400_BAD_REQUEST
                 )
             item_id_str = str(item_id)
             if item_id_str not in template_item_ids:
+                audit_checkin_failed(
+                    action, actor=actor, reason="invalid answers", **audit_ids
+                )
                 return Response(
                     {"error": f"checklist_item_id {item_id_str} is not part of this template"},
                     status=status.HTTP_400_BAD_REQUEST
                 )
             if item_id_str in seen_ids:
+                audit_checkin_failed(
+                    action, actor=actor, reason="invalid answers", **audit_ids
+                )
                 return Response(
                     {"error": f"Duplicate answer for checklist_item_id {item_id_str}"},
                     status=status.HTTP_400_BAD_REQUEST
@@ -772,6 +848,9 @@ class CheckInViewSet(viewsets.ModelViewSet):
 
         if seen_ids != template_item_ids:
             missing = template_item_ids - seen_ids
+            audit_checkin_failed(
+                action, actor=actor, reason="invalid answers", **audit_ids
+            )
             return Response(
                 {"error": f"Missing answers for template items: {list(missing)}"},
                 status=status.HTTP_400_BAD_REQUEST
@@ -814,6 +893,7 @@ class CheckInViewSet(viewsets.ModelViewSet):
         response_data = self.get_serializer(checkin).data
         response_data["message"] = "Checklist submitted successfully"
         response_data["success"] = True
+        audit_checkin_success(action, actor=actor, **audit_ids)
         return Response(response_data, status=status.HTTP_201_CREATED)
 
     def _assignment_has_scheduled_checkpoints(self, assignment):
@@ -1116,6 +1196,13 @@ class CheckInViewSet(viewsets.ModelViewSet):
         window. Does not use scheduled slot times or +- delay grace.
         Scheduled assignments must continue using scan / scan_v2.
         """
+        action = "scan_unscheduled"
+        actor = request.user
+        audit_ids = scan_ids_from_request(getattr(request, "data", None), actor=actor)
+        # Unscheduled resolves checkpoint from QR — never log QR payload.
+        audit_ids["checkpoint_id"] = None
+        audit_checkin_attempt(action, actor=actor, **audit_ids)
+
         logger.info("========== [SCAN_UNSCHEDULED_API] START ==========")
         try:
             err, ctx = self._validate_unscheduled_scan_request(request)
@@ -1124,7 +1211,29 @@ class CheckInViewSet(viewsets.ModelViewSet):
                     "[SCAN_UNSCHEDULED_API] Validation failed: %s",
                     getattr(err, "data", err),
                 )
+                reason = "validation"
+                err_data = getattr(err, "data", None) or {}
+                err_text = str(err_data.get("error") or err_data.get("detail") or "")
+                if "too far" in err_text.lower():
+                    reason = "too far"
+                elif "outside the shift window" in err_text.lower():
+                    reason = "outside shift window"
+                elif "qr" in err_text.lower() or "checkpoint not found" in err_text.lower():
+                    reason = "checkpoint not found"
+                elif "scheduled checkpoints" in err_text.lower():
+                    reason = "scheduled assignment"
+                elif "last minute" in err_text.lower():
+                    reason = "rescan cooldown"
+                audit_checkin_failed(action, actor=actor, reason=reason, **audit_ids)
                 return err
+
+            audit_ids.update({
+                "user_id": getattr(ctx["guard"], "id", audit_ids.get("user_id")),
+                "assignment_id": getattr(ctx["assignment"], "id", audit_ids.get("assignment_id")),
+                "checkpoint_id": getattr(ctx["checkpoint"], "id", None),
+                "shift_id": getattr(ctx["shift"], "id", audit_ids.get("shift_id")),
+                "site_id": getattr(ctx["assignment"], "location_id", None),
+            })
 
             payload = {
                 "guard": str(ctx["guard"].id),
@@ -1156,9 +1265,11 @@ class CheckInViewSet(viewsets.ModelViewSet):
                 ctx["checkpoint"].id,
             )
             logger.info("========== [SCAN_UNSCHEDULED_API] END ==========")
+            audit_checkin_success(action, actor=actor, **audit_ids)
             return Response(response_data, status=status.HTTP_201_CREATED)
         except Exception:
             logger.exception("[SCAN_UNSCHEDULED_API] UNEXPECTED ERROR")
+            audit_checkin_failed(action, actor=actor, reason="unexpected error", **audit_ids)
             return Response(
                 {"error": "An unexpected error occurred during check-in."},
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -1186,8 +1297,20 @@ class CheckInViewSet(viewsets.ModelViewSet):
         Client sends only `assign_id`. Guard and shift are taken from the
         assignment. Missing / invalid assign_id → empty scanned list (200).
         """
+        action = "unscheduled_scanned"
+        actor = request.user
         assign_id = (request.query_params.get("assign_id") or "").strip()
+        audit_ids = {
+            "user_id": getattr(actor, "id", None),
+            "assignment_id": assign_id or None,
+            "checkpoint_id": None,
+            "site_id": None,
+            "shift_id": None,
+        }
+        audit_checkin_attempt(action, actor=actor, **audit_ids)
+
         if not assign_id:
+            audit_checkin_success(action, actor=actor, **audit_ids)
             return self._empty_unscheduled_scanned_response()
 
         try:
@@ -1197,8 +1320,10 @@ class CheckInViewSet(viewsets.ModelViewSet):
                 .first()
             )
         except (TypeError, ValueError):
+            audit_checkin_success(action, actor=actor, **audit_ids)
             return self._empty_unscheduled_scanned_response(assign_id)
         if not assignment:
+            audit_checkin_success(action, actor=actor, **audit_ids)
             return self._empty_unscheduled_scanned_response(assign_id)
 
         # Only the assignment's guard (or staff) may list its scans
@@ -1206,9 +1331,20 @@ class CheckInViewSet(viewsets.ModelViewSet):
         is_owner = str(assignment.guard_id) == str(getattr(caller, "id", ""))
         is_staff = bool(getattr(caller, "is_superuser", False))
         if not is_owner and not is_staff:
+            audit_checkin_success(action, actor=actor, **audit_ids)
             return self._empty_unscheduled_scanned_response(assign_id)
 
+        audit_ids.update({
+            "assignment_id": assignment.id,
+            "site_id": getattr(assignment, "location_id", None),
+            "shift_id": getattr(assignment, "shift_id", None),
+            "user_id": getattr(assignment, "guard_id", audit_ids.get("user_id")),
+        })
+
         if self._assignment_has_scheduled_checkpoints(assignment):
+            audit_checkin_failed(
+                action, actor=actor, reason="scheduled assignment", **audit_ids
+            )
             return Response(
                 {
                     "error": (
@@ -1222,6 +1358,7 @@ class CheckInViewSet(viewsets.ModelViewSet):
         shift = assignment.shift
         guard = assignment.guard
         if not shift or not guard:
+            audit_checkin_success(action, actor=actor, **audit_ids)
             return self._empty_unscheduled_scanned_response(assign_id)
 
         user_tz = get_user_timezone_from_request(request)
@@ -1230,6 +1367,7 @@ class CheckInViewSet(viewsets.ModelViewSet):
             assignment, shift, user_tz, now_user
         )
         if window is None:
+            audit_checkin_success(action, actor=actor, **audit_ids)
             return Response(
                 {
                     "assign_id": str(assignment.id),
@@ -1283,6 +1421,7 @@ class CheckInViewSet(viewsets.ModelViewSet):
                 }
             )
 
+        audit_checkin_success(action, actor=actor, **audit_ids)
         return Response(
             {
                 "assign_id": str(assignment.id),

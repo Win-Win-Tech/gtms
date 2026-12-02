@@ -10,6 +10,13 @@ from django.core.mail import EmailMessage
 from django.core.validators import validate_email
 from django.core.exceptions import ValidationError
 
+from reports.audit_helpers import (
+    audit_report_attempt,
+    audit_report_failed,
+    audit_report_success,
+    short_failure_reason,
+)
+
 logger = logging.getLogger(__name__)
 
 # Split on comma / semicolon / whitespace / newlines — chips and pasted lists
@@ -51,9 +58,24 @@ def send_report_email(location, subject, body_lines, attachments, recipients, cc
     To: first address in recipients; remaining To addresses go BCC.
     CC: optional separate list (does not affect To/BCC split).
     """
+    org_id = getattr(location, "id", None)
+    raw_att_count = len(attachments or [])
+    audit_report_attempt(
+        "dispatch",
+        org_id=org_id,
+        attachment_count=raw_att_count,
+    )
+
     to = parse_recipients(recipients)
     if not to:
         logger.warning("No valid recipients for location %s", location.name)
+        audit_report_failed(
+            "dispatch",
+            reason="no recipients",
+            org_id=org_id,
+            attachment_count=raw_att_count,
+            recipient_count=0,
+        )
         return {"sent": False, "attachments_count": 0, "reason": "no_recipients"}
 
     cc_emails = parse_recipients(cc or [])
@@ -63,6 +85,13 @@ def send_report_email(location, subject, body_lines, attachments, recipients, cc
 
     valid = [a for a in (attachments or []) if a.get("content") and a.get("filename")]
     if not valid:
+        audit_report_failed(
+            "dispatch",
+            reason="no attachments",
+            org_id=org_id,
+            attachment_count=0,
+            recipient_count=len(to),
+        )
         return {"sent": False, "attachments_count": 0, "reason": "no_attachments"}
 
     body = "\n".join(
@@ -102,7 +131,25 @@ def send_report_email(location, subject, body_lines, attachments, recipients, cc
         len(cc_emails),
         len(valid),
     )
-    email.send(fail_silently=False)
+    try:
+        email.send(fail_silently=False)
+    except Exception as exc:
+        audit_report_failed(
+            "dispatch",
+            reason=short_failure_reason(exc),
+            org_id=org_id,
+            attachment_count=len(valid),
+            recipient_count=len(to),
+        )
+        raise
+
+    audit_report_success(
+        "dispatch",
+        org_id=org_id,
+        attachment_count=len(valid),
+        recipient_count=len(to),
+        row_count=sum(a.get("row_count") or 0 for a in valid),
+    )
     return {
         "sent": True,
         "attachments_count": len(valid),

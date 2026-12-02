@@ -9,6 +9,13 @@ from rest_framework.views import APIView
 
 from scheduler.models import Location, Shift
 
+from .audit_helpers import (
+    audit_rollcall_attempt,
+    audit_rollcall_failed,
+    audit_rollcall_success,
+    ids_from_request_data,
+    ids_from_session,
+)
 from .exports import generate_rollcall_excel, generate_rollcall_pdf
 from .models import RollCallSession
 from .serializers import RollCallSessionSerializer
@@ -128,14 +135,25 @@ class RollCallStartSessionView(APIView):
     parser_classes = [MultiPartParser, FormParser]
 
     def post(self, request):
+        actor = request.user
+        action = "create"
+        audit_ids = ids_from_request_data(request.data, actor=actor)
+        audit_rollcall_attempt(action, actor=actor, **audit_ids)
+
         shift_id = request.data.get("shift_id")
         start_photo = request.FILES.get("start_photo") or request.FILES.get("image")
         if not shift_id:
+            audit_rollcall_failed(
+                action, actor=actor, reason="missing shift_id", **audit_ids
+            )
             return Response(
                 {"error": "shift_id is required"},
                 status=status.HTTP_400_BAD_REQUEST,
             )
         if not start_photo:
+            audit_rollcall_failed(
+                action, actor=actor, reason="missing start_photo", **audit_ids
+            )
             return Response(
                 {"error": "start_photo is required"},
                 status=status.HTTP_400_BAD_REQUEST,
@@ -145,8 +163,12 @@ class RollCallStartSessionView(APIView):
             request, request.data.get("location_id")
         )
         if err:
+            audit_rollcall_failed(action, actor=actor, reason="validation", **audit_ids)
             return Response({"error": err}, status=status.HTTP_400_BAD_REQUEST)
         if not location_id:
+            audit_rollcall_failed(
+                action, actor=actor, reason="missing location_id", **audit_ids
+            )
             return Response(
                 {"error": "location_id is required"},
                 status=status.HTTP_400_BAD_REQUEST,
@@ -154,6 +176,9 @@ class RollCallStartSessionView(APIView):
 
         location = Location.objects.filter(id=location_id, is_deleted=False).first()
         if not location:
+            audit_rollcall_failed(
+                action, actor=actor, reason="location not found", **audit_ids
+            )
             return Response(
                 {"error": "Location not found"},
                 status=status.HTTP_404_NOT_FOUND,
@@ -163,6 +188,9 @@ class RollCallStartSessionView(APIView):
             id=shift_id, location_id=location_id, is_deleted=False
         ).first()
         if not shift:
+            audit_rollcall_failed(
+                action, actor=actor, reason="shift not found", **audit_ids
+            )
             return Response(
                 {"error": "Shift not found for this location"},
                 status=status.HTTP_404_NOT_FOUND,
@@ -180,6 +208,9 @@ class RollCallStartSessionView(APIView):
         session.start_photo = start_photo
         session.save()
 
+        audit_rollcall_success(
+            action, actor=actor, **ids_from_session(session, actor=actor)
+        )
         serializer = RollCallSessionSerializer(session, context={"request": request})
         return Response(serializer.data, status=status.HTTP_201_CREATED)
 
@@ -191,8 +222,18 @@ class RollCallEndSessionView(APIView):
     parser_classes = [MultiPartParser, FormParser]
 
     def post(self, request, session_id):
+        actor = request.user
+        action = "submit"
+        audit_ids = ids_from_request_data(
+            request.data, actor=actor, session_id=session_id
+        )
+        audit_rollcall_attempt(action, actor=actor, **audit_ids)
+
         end_photo = request.FILES.get("end_photo") or request.FILES.get("image")
         if not end_photo:
+            audit_rollcall_failed(
+                action, actor=actor, reason="missing end_photo", **audit_ids
+            )
             return Response(
                 {"error": "end_photo is required"},
                 status=status.HTTP_400_BAD_REQUEST,
@@ -202,8 +243,12 @@ class RollCallEndSessionView(APIView):
             request, request.data.get("location_id")
         )
         if err:
+            audit_rollcall_failed(action, actor=actor, reason="validation", **audit_ids)
             return Response({"error": err}, status=status.HTTP_400_BAD_REQUEST)
         if not location_id:
+            audit_rollcall_failed(
+                action, actor=actor, reason="missing location_id", **audit_ids
+            )
             return Response(
                 {"error": "location_id is required"},
                 status=status.HTTP_400_BAD_REQUEST,
@@ -211,16 +256,24 @@ class RollCallEndSessionView(APIView):
 
         session = _base_qs().filter(id=session_id).first()
         if not session:
+            audit_rollcall_failed(
+                action, actor=actor, reason="not found", **audit_ids
+            )
             return Response(
                 {"error": "Session not found"},
                 status=status.HTTP_404_NOT_FOUND,
             )
+        audit_ids.update(ids_from_session(session, actor=actor))
         if str(session.location_id) != str(location_id):
+            audit_rollcall_failed(action, actor=actor, reason="forbidden", **audit_ids)
             return Response(
                 {"error": "Session does not belong to your location"},
                 status=status.HTTP_403_FORBIDDEN,
             )
         if session.status != RollCallSession.STATUS_OPEN:
+            audit_rollcall_failed(
+                action, actor=actor, reason="already closed", **audit_ids
+            )
             return Response(
                 {"error": "Session is already closed"},
                 status=status.HTTP_400_BAD_REQUEST,
@@ -232,6 +285,9 @@ class RollCallEndSessionView(APIView):
         session.status = RollCallSession.STATUS_CLOSED
         session.save()
 
+        audit_rollcall_success(
+            action, actor=actor, **ids_from_session(session, actor=actor)
+        )
         serializer = RollCallSessionSerializer(session, context={"request": request})
         return Response(serializer.data)
 

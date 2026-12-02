@@ -13,6 +13,8 @@ from rest_framework.parsers import FormParser, MultiPartParser
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from audit.context import audit_print
+
 logger = logging.getLogger(__name__)
 
 
@@ -25,7 +27,17 @@ def _apply_v6_liveness_and_face(request, user, org_location, raw_bytes, timing):
         return None
 
     require_liveness = bool(getattr(request, "_gtms_require_liveness", False)) or liveness_required()
+    face_ctx = {
+        "user_id": str(getattr(user, "id", "") or ""),
+        "location_id": str(getattr(org_location, "id", "") or ""),
+        "require_liveness": require_liveness,
+    }
     if not is_face_attendance_available():
+        audit_print(
+            "punch face check unavailable",
+            level="ERROR",
+            context=face_ctx,
+        )
         return Response(
             {
                 "error": "Face attendance is enabled for this location but face_recognition is not installed on the server.",
@@ -34,11 +46,22 @@ def _apply_v6_liveness_and_face(request, user, org_location, raw_bytes, timing):
             status=status.HTTP_503_SERVICE_UNAVAILABLE,
         )
     if not raw_bytes:
+        audit_print(
+            "punch face check failed: missing image",
+            level="WARN",
+            context=face_ctx,
+        )
         return Response({"error": "Face attendance requires an image"}, status=status.HTTP_400_BAD_REQUEST)
     ok, msg, _dist_face = verify_user_face(
         user, raw_bytes, timing_dict=timing, require_liveness=require_liveness
     )
     if not ok:
+        # Never log image/base64 — message only (liveness reject / face mismatch).
+        audit_print(
+            "punch face/liveness rejected",
+            level="WARN",
+            context={**face_ctx, "error": (msg or "")[:200]},
+        )
         return Response({"error": msg}, status=status.HTTP_400_BAD_REQUEST)
     return None
 
@@ -820,11 +843,31 @@ class AttendanceCheckinViewSetV5(viewsets.GenericViewSet):
             _t_req = _time.perf_counter()
             timing = {}
             user = request.user
+            site_id_in = request.data.get("site_id")
+            require_liveness = bool(getattr(request, "_gtms_require_liveness", False))
+            audit_print(
+                "checkin attempt received",
+                level="INFO",
+                context={
+                    "user_id": str(getattr(user, "id", "") or ""),
+                    "punch": "checkin",
+                    "site_id": str(site_id_in) if site_id_in not in (None, "") else None,
+                    "require_liveness": require_liveness,
+                },
+            )
             user_tz = get_user_timezone_from_request(request)
             live = self._live()
             assignment, shift_start_date = live.get_today_assignment_v2(user, request)
 
             if not assignment:
+                audit_print(
+                    "checkin failed: no shifts today",
+                    level="WARN",
+                    context={
+                        "user_id": str(getattr(user, "id", "") or ""),
+                        "punch": "checkin",
+                    },
+                )
                 return Response({"message": "No shifts today"}, status=status.HTTP_400_BAD_REQUEST)
 
             shift = assignment.shift
@@ -832,7 +875,7 @@ class AttendanceCheckinViewSetV5(viewsets.GenericViewSet):
             lat, lon = self._parse_punch_coords(request)
 
             matched_site, _dist, resolution = resolve_v5_punch_site(
-                site_id=request.data.get("site_id"),
+                site_id=site_id_in,
                 latitude=lat,
                 longitude=lon,
                 org_location_id=org_location.id,
@@ -855,6 +898,17 @@ class AttendanceCheckinViewSetV5(viewsets.GenericViewSet):
                     user, assignment, shift, org_location, search_start_utc, search_end_utc
                 )
             except CheckinTooSoonAfterCheckout as exc:
+                audit_print(
+                    "checkin failed: too soon after checkout",
+                    level="WARN",
+                    context={
+                        "user_id": str(getattr(user, "id", "") or ""),
+                        "punch": "checkin",
+                        "location_id": str(getattr(org_location, "id", "") or ""),
+                        "site_id": str(getattr(matched_site, "id", "") or "") or None,
+                        "remaining_seconds": getattr(exc, "remaining", None),
+                    },
+                )
                 return Response(
                     {
                         "error": f"Check-in allowed {exc.min_minutes} minute(s) after checkout",
@@ -877,16 +931,37 @@ class AttendanceCheckinViewSetV5(viewsets.GenericViewSet):
                     attendance = get_or_create_attendance_for_shift_day(
                         user, assignment, shift, org_location, shift_start_date
                     )
+                    burst_site = matched_site or open_checkin.site
+                    audit_print(
+                        "checkin burst duplicate",
+                        level="INFO",
+                        context={
+                            "user_id": str(getattr(user, "id", "") or ""),
+                            "punch": "checkin",
+                            "location_id": str(getattr(org_location, "id", "") or ""),
+                            "site_id": str(getattr(burst_site, "id", "") or "") or None,
+                        },
+                    )
                     return self._v5_punch_response(
                         request,
                         attendance,
-                        matched_site or open_checkin.site,
+                        burst_site,
                         resolution,
                         "checkin",
                         status.HTTP_200_OK,
                         timing=timing,
                     )
                 checkin_time_user = to_user_timezone(open_checkin.timestamp, user_tz)
+                audit_print(
+                    "checkin failed: already checked in",
+                    level="WARN",
+                    context={
+                        "user_id": str(getattr(user, "id", "") or ""),
+                        "punch": "checkin",
+                        "location_id": str(getattr(org_location, "id", "") or ""),
+                        "site_id": str(open_checkin.site_id) if open_checkin.site_id else None,
+                    },
+                )
                 return Response(
                     {
                         "error": "You already have an active check-in session. Please check out before checking in again.",
@@ -921,6 +996,17 @@ class AttendanceCheckinViewSetV5(viewsets.GenericViewSet):
                     site_id=getattr(matched_site, "id", None),
                 )
             except (ConsecutiveWorkLimitExceeded, MonthlyHourLimitExceeded) as exc:
+                audit_print(
+                    "checkin failed: work/hours limit",
+                    level="WARN",
+                    context={
+                        "user_id": str(getattr(user, "id", "") or ""),
+                        "punch": "checkin",
+                        "location_id": str(getattr(org_location, "id", "") or ""),
+                        "site_id": str(getattr(matched_site, "id", "") or "") or None,
+                        "code": getattr(exc, "code", None) or type(exc).__name__,
+                    },
+                )
                 return Response(exc.as_dict(), status=status.HTTP_400_BAD_REQUEST)
 
             # Phase 5: cheap site+shift+role headcount (early exit when no caps).
@@ -945,6 +1031,16 @@ class AttendanceCheckinViewSetV5(viewsets.GenericViewSet):
                     timing["headcount_ms"] = int((_time.perf_counter() - _t_hc) * 1000)
                     timing["headcount_skipped"] = hc_info.get("headcount_skipped") or ""
                 except SiteShiftRoleCapExceeded as exc:
+                    audit_print(
+                        "checkin failed: headcount cap",
+                        level="WARN",
+                        context={
+                            "user_id": str(getattr(user, "id", "") or ""),
+                            "punch": "checkin",
+                            "location_id": str(getattr(org_location, "id", "") or ""),
+                            "site_id": str(punch_site_id),
+                        },
+                    )
                     return Response(exc.as_dict(), status=status.HTTP_400_BAD_REQUEST)
 
             image_file = request.FILES.get("image") or request.FILES.get("checkin_image")
@@ -981,6 +1077,16 @@ class AttendanceCheckinViewSetV5(viewsets.GenericViewSet):
                             timing=timing,
                         )
                     checkin_time_user = to_user_timezone(open_checkin.timestamp, user_tz)
+                    audit_print(
+                        "checkin failed: already checked in",
+                        level="WARN",
+                        context={
+                            "user_id": str(getattr(user, "id", "") or ""),
+                            "punch": "checkin",
+                            "location_id": str(getattr(org_location, "id", "") or ""),
+                            "site_id": str(open_checkin.site_id) if open_checkin.site_id else None,
+                        },
+                    )
                     return Response(
                         {
                             "error": "You already have an active check-in session. Please check out before checking in again.",
@@ -1042,10 +1148,30 @@ class AttendanceCheckinViewSetV5(viewsets.GenericViewSet):
                 timing.get("total_ms"),
             )
 
+            audit_print(
+                "checkin success",
+                level="INFO",
+                context={
+                    "user_id": str(getattr(user, "id", "") or ""),
+                    "punch": "checkin",
+                    "location_id": str(getattr(org_location, "id", "") or ""),
+                    "site_id": str(getattr(matched_site, "id", "") or "") or None,
+                    "require_liveness": require_liveness,
+                },
+            )
             return self._v5_punch_response(
                 request, attendance, matched_site, resolution, "checkin", status.HTTP_201_CREATED, timing=timing
             )
         except (ValidationError, PermissionDenied) as exc:
+            audit_print(
+                "checkin failed: validation or permission",
+                level="WARN",
+                context={
+                    "user_id": str(getattr(getattr(request, "user", None), "id", "") or ""),
+                    "punch": "checkin",
+                    "error": str(exc)[:200],
+                },
+            )
             return _v5_error(exc)
 
     @action(detail=False, methods=["post"], url_path="checkin_v6")
@@ -1074,11 +1200,31 @@ class AttendanceCheckinViewSetV5(viewsets.GenericViewSet):
 
         try:
             user = request.user
+            site_id_in = request.data.get("site_id")
+            require_liveness = bool(getattr(request, "_gtms_require_liveness", False))
+            audit_print(
+                "checkout attempt received",
+                level="INFO",
+                context={
+                    "user_id": str(getattr(user, "id", "") or ""),
+                    "punch": "checkout",
+                    "site_id": str(site_id_in) if site_id_in not in (None, "") else None,
+                    "require_liveness": require_liveness,
+                },
+            )
             user_tz = get_user_timezone_from_request(request)
             live = self._live()
             assignment, shift_start_date = live.get_today_assignment_v2(user, request)
 
             if not assignment:
+                audit_print(
+                    "checkout failed: no shifts today",
+                    level="WARN",
+                    context={
+                        "user_id": str(getattr(user, "id", "") or ""),
+                        "punch": "checkout",
+                    },
+                )
                 return Response({"message": "No shifts today"}, status=status.HTTP_400_BAD_REQUEST)
 
             shift = assignment.shift
@@ -1105,7 +1251,25 @@ class AttendanceCheckinViewSetV5(viewsets.GenericViewSet):
                 ).first()
                 has_checkin = CheckInLog.objects.filter(**log_filter, type="checkin").exists()
                 if not has_checkin and not (attendance_probe and attendance_probe.checkin_time):
+                    audit_print(
+                        "checkout failed: before checkin",
+                        level="WARN",
+                        context={
+                            "user_id": str(getattr(user, "id", "") or ""),
+                            "punch": "checkout",
+                            "location_id": str(getattr(org_location, "id", "") or ""),
+                        },
+                    )
                     return Response({"message": "Cannot checkout before checkin"}, status=status.HTTP_400_BAD_REQUEST)
+                audit_print(
+                    "checkout failed: no open checkin",
+                    level="WARN",
+                    context={
+                        "user_id": str(getattr(user, "id", "") or ""),
+                        "punch": "checkout",
+                        "location_id": str(getattr(org_location, "id", "") or ""),
+                    },
+                )
                 return Response(
                     {
                         "error": "No open check-in session found for checkout.",
@@ -1116,6 +1280,15 @@ class AttendanceCheckinViewSetV5(viewsets.GenericViewSet):
 
             checkin_site_id = open_checkin.site_id
             if not checkin_site_id:
+                audit_print(
+                    "checkout failed: checkin site missing",
+                    level="WARN",
+                    context={
+                        "user_id": str(getattr(user, "id", "") or ""),
+                        "punch": "checkout",
+                        "location_id": str(getattr(org_location, "id", "") or ""),
+                    },
+                )
                 return Response(
                     {
                         "error": "Check-in site is missing. Please check in again using checkin_v5.",
@@ -1125,7 +1298,7 @@ class AttendanceCheckinViewSetV5(viewsets.GenericViewSet):
                 )
 
             matched_site, _dist, resolution = resolve_v5_punch_site(
-                site_id=request.data.get("site_id"),
+                site_id=site_id_in,
                 latitude=lat,
                 longitude=lon,
                 org_location_id=org_location.id,
@@ -1134,6 +1307,17 @@ class AttendanceCheckinViewSetV5(viewsets.GenericViewSet):
 
             if str(matched_site.id) != str(checkin_site_id):
                 checkin_site_name = getattr(open_checkin.site, "name", None) or str(checkin_site_id)
+                audit_print(
+                    "checkout failed: site mismatch",
+                    level="WARN",
+                    context={
+                        "user_id": str(getattr(user, "id", "") or ""),
+                        "punch": "checkout",
+                        "location_id": str(getattr(org_location, "id", "") or ""),
+                        "site_id": str(matched_site.id),
+                        "checkin_site_id": str(checkin_site_id),
+                    },
+                )
                 return Response(
                     {
                         "error": "Checkout site must match your check-in site.",
@@ -1215,10 +1399,30 @@ class AttendanceCheckinViewSetV5(viewsets.GenericViewSet):
                 timing.get("total_ms"),
             )
 
+            audit_print(
+                "checkout success",
+                level="INFO",
+                context={
+                    "user_id": str(getattr(user, "id", "") or ""),
+                    "punch": "checkout",
+                    "location_id": str(getattr(org_location, "id", "") or ""),
+                    "site_id": str(getattr(matched_site, "id", "") or "") or None,
+                    "require_liveness": require_liveness,
+                },
+            )
             return self._v5_punch_response(
                 request, attendance, matched_site, resolution, "checkout", status.HTTP_200_OK, timing=timing
             )
         except (ValidationError, PermissionDenied) as exc:
+            audit_print(
+                "checkout failed: validation or permission",
+                level="WARN",
+                context={
+                    "user_id": str(getattr(getattr(request, "user", None), "id", "") or ""),
+                    "punch": "checkout",
+                    "error": str(exc)[:200],
+                },
+            )
             return _v5_error(exc)
 
     @action(detail=False, methods=["post"], url_path="checkout_v6")

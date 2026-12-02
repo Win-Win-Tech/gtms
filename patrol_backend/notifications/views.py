@@ -4,6 +4,12 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from .audit_helpers import (
+    audit_notify_attempt,
+    audit_notify_failed,
+    audit_notify_success,
+    redact_fcm_token,
+)
 from .models import DeviceToken, NotificationLog
 from .serializers import DeviceTokenSerializer, NotificationLogSerializer
 
@@ -17,18 +23,38 @@ class DeviceTokenView(APIView):
     permission_classes = [IsAuthenticated]
 
     def post(self, request):
+        action_name = "device-token-register"
+        actor = request.user
         token = (request.data.get("token") or "").strip()
         device_type = (request.data.get("device_type") or "").strip().lower()
         device_id = (request.data.get("device_id") or "").strip()
         app_version = (request.data.get("app_version") or "").strip()
+        fingerprint = redact_fcm_token(token)
+
+        audit_notify_attempt(
+            action_name,
+            actor=actor,
+            device_type=device_type or None,
+            token_fingerprint=fingerprint,
+        )
 
         if not token:
+            audit_notify_failed(
+                action_name, actor=actor, reason="token required", device_type=device_type or None
+            )
             return Response({"error": "token is required"}, status=status.HTTP_400_BAD_REQUEST)
         if device_type not in (
             DeviceToken.DEVICE_ANDROID,
             DeviceToken.DEVICE_IOS,
             DeviceToken.DEVICE_WEB,
         ):
+            audit_notify_failed(
+                action_name,
+                actor=actor,
+                reason="bad device_type",
+                device_type=device_type or None,
+                token_fingerprint=fingerprint,
+            )
             return Response(
                 {"error": "device_type must be android, ios, or web"},
                 status=status.HTTP_400_BAD_REQUEST,
@@ -52,18 +78,47 @@ class DeviceTokenView(APIView):
                 is_active=True,
             ).exclude(id=obj.id).update(is_active=False)
 
+        audit_notify_success(
+            action_name,
+            actor=actor,
+            device_type=device_type,
+            device_token_id=obj.id,
+            token_fingerprint=fingerprint,
+            result_count=1 if created else 0,
+        )
         return Response(
             DeviceTokenSerializer(obj).data,
             status=status.HTTP_201_CREATED if created else status.HTTP_200_OK,
         )
 
     def delete(self, request):
+        action_name = "device-token-deactivate"
+        actor = request.user
         token = (request.data.get("token") or request.query_params.get("token") or "").strip()
+        fingerprint = redact_fcm_token(token)
+        audit_notify_attempt(
+            action_name, actor=actor, token_fingerprint=fingerprint
+        )
         if not token:
+            audit_notify_failed(action_name, actor=actor, reason="token required")
             return Response({"error": "token is required"}, status=status.HTTP_400_BAD_REQUEST)
         updated = DeviceToken.objects.filter(token=token, user=request.user).update(
             is_active=False
         )
+        if updated:
+            audit_notify_success(
+                action_name,
+                actor=actor,
+                token_fingerprint=fingerprint,
+                result_count=updated,
+            )
+        else:
+            audit_notify_failed(
+                action_name,
+                actor=actor,
+                reason="not found",
+                token_fingerprint=fingerprint,
+            )
         return Response({"deactivated": updated > 0})
 
 

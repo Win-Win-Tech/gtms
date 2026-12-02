@@ -1,6 +1,10 @@
 """
-Support ticket email channel — reuses Django EMAIL_* / DEFAULT_FROM_EMAIL
-(same stack as reports/services/email_sender.py). Never raises into APIs.
+Support ticket email helpers — unused by ticket notify paths.
+
+Historically sent create/assign/close/reopen/SLA emails via Django EMAIL_* /
+DEFAULT_FROM_EMAIL (same stack as reports/services/email_sender.py).
+support/notifications.py no longer calls these; module kept for optional reuse.
+Never raises into APIs when used.
 """
 
 from __future__ import annotations
@@ -30,6 +34,8 @@ def send_support_email(*, to_user, subject: str, body: str) -> bool:
     """
     Send a plain-text support notification email to a user.
     Returns True if send was attempted successfully.
+
+    Not invoked by support/notifications.py (ticket email channel disabled).
     """
     if not to_user:
         return False

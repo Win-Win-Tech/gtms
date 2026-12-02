@@ -44,5 +44,5 @@ REST_FRAMEWORK = {
     },
 }
 
-# Capture support emails in django.core.mail.outbox during tests
+# Locmem backend (ticket email channel disabled; still useful for other mail tests)
 EMAIL_BACKEND = "django.core.mail.backends.locmem.EmailBackend"

@@ -5,6 +5,8 @@ from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from audit.context import audit_print
+
 from .exports import generate_support_excel, generate_support_pdf
 from .models import SupportTicket, TicketAttachment, TicketCategory, TicketComment
 from .pagination import paginate_queryset
@@ -26,6 +28,7 @@ from .serializers import (
 )
 from .services import (
     TicketWorkflowError,
+    _ticket_audit_context,
     add_ticket_attachment,
     assert_viewer_may_mutate,
     assign_ticket,
@@ -158,6 +161,11 @@ def _create_ticket_from_request(request):
     """
     role = (getattr(request.user, "role", None) or "").strip().lower()
     if role == "support" and not is_super_admin_user(request.user):
+        audit_print(
+            "ticket create failed",
+            level="WARN",
+            context=_ticket_audit_context(action="create", actor=request.user),
+        )
         return _err(
             "Support users cannot raise tickets.",
             code=status.HTTP_403_FORBIDDEN,
@@ -171,6 +179,11 @@ def _create_ticket_from_request(request):
         },
     )
     if not ser.is_valid():
+        audit_print(
+            "ticket create failed",
+            level="WARN",
+            context=_ticket_audit_context(action="create", actor=request.user),
+        )
         return _err("Validation failed", ser.errors)
     ticket = ser.save()
     detail = SupportTicketDetailSerializer(ticket, context={"request": request})
@@ -551,6 +564,13 @@ class TicketActionsView(APIView):
     def post(self, request, pk):
         action = (request.data.get("action") or "").strip().lower()
         if not action:
+            audit_print(
+                "ticket action failed",
+                level="WARN",
+                context=_ticket_audit_context(
+                    ticket_id=pk, action=None, actor=request.user
+                ),
+            )
             return _err(
                 "action is required.",
                 {"action": ["This field is required."]},
@@ -584,6 +604,13 @@ class TicketActionsView(APIView):
 
         if action == "pickup":
             if not is_support_console_user(request.user):
+                audit_print(
+                    "ticket pickup failed",
+                    level="WARN",
+                    context=_ticket_audit_context(
+                        ticket_id=pk, action="pickup", actor=request.user
+                    ),
+                )
                 return _err("SUPPORT role required.", code=status.HTTP_403_FORBIDDEN)
             try:
                 ticket = pickup_ticket(ticket_id=pk, actor=request.user)
@@ -593,9 +620,23 @@ class TicketActionsView(APIView):
 
         if action == "assign":
             if not is_support_console_user(request.user):
+                audit_print(
+                    "ticket assign failed",
+                    level="WARN",
+                    context=_ticket_audit_context(
+                        ticket_id=pk, action="assign", actor=request.user
+                    ),
+                )
                 return _err("SUPPORT role required.", code=status.HTTP_403_FORBIDDEN)
             assignee_id = request.data.get("assignee_id")
             if not assignee_id:
+                audit_print(
+                    "ticket assign failed",
+                    level="WARN",
+                    context=_ticket_audit_context(
+                        ticket_id=pk, action="assign", actor=request.user
+                    ),
+                )
                 return _err(
                     "assignee_id is required.",
                     {"assignee_id": ["This field is required."]},
@@ -614,10 +655,24 @@ class TicketActionsView(APIView):
 
         if action == "transfer":
             if not is_support_console_user(request.user):
+                audit_print(
+                    "ticket assign failed",
+                    level="WARN",
+                    context=_ticket_audit_context(
+                        ticket_id=pk, action="assign", actor=request.user
+                    ),
+                )
                 return _err("SUPPORT role required.", code=status.HTTP_403_FORBIDDEN)
             assignee_id = request.data.get("assignee_id")
             comment = request.data.get("comment") or ""
             if not assignee_id:
+                audit_print(
+                    "ticket assign failed",
+                    level="WARN",
+                    context=_ticket_audit_context(
+                        ticket_id=pk, action="assign", actor=request.user
+                    ),
+                )
                 return _err(
                     "assignee_id is required.",
                     {"assignee_id": ["This field is required."]},
@@ -635,6 +690,13 @@ class TicketActionsView(APIView):
 
         if action == "resolve":
             if not is_support_console_user(request.user):
+                audit_print(
+                    "ticket resolve failed",
+                    level="WARN",
+                    context=_ticket_audit_context(
+                        ticket_id=pk, action="resolve", actor=request.user
+                    ),
+                )
                 return _err("SUPPORT role required.", code=status.HTTP_403_FORBIDDEN)
             summary = _resolve_summary_from_data(request.data)
             try:
@@ -647,6 +709,13 @@ class TicketActionsView(APIView):
 
         if action in ("refer_back", "invalidate"):
             if not is_support_console_user(request.user):
+                audit_print(
+                    "ticket refer_back failed",
+                    level="WARN",
+                    context=_ticket_audit_context(
+                        ticket_id=pk, action="refer_back", actor=request.user
+                    ),
+                )
                 return _err("SUPPORT role required.", code=status.HTTP_403_FORBIDDEN)
             reason = request.data.get("reason") or request.data.get("comment") or ""
             try:
@@ -657,6 +726,13 @@ class TicketActionsView(APIView):
                 return _workflow_err(exc)
             return _ok("Ticket referred back", _detail_payload(ticket, request))
 
+        audit_print(
+            "ticket action failed",
+            level="WARN",
+            context=_ticket_audit_context(
+                ticket_id=pk, action=action, actor=request.user
+            ),
+        )
         return _err(
             f"Unknown action '{action}'.",
             {

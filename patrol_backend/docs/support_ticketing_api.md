@@ -6,7 +6,7 @@ Phase 3: creator-filtered activity embedded on detail, resolve/close (+ lifecycl
 Phase 4: SUPPORT dashboard metrics (global / org / site), list pagination, write rate limits, composite indexes, creator reopen of `RESOLVED`.  
 Phase 5: **Mobile Help & Support** contract (Raise Ticket / My Tickets / Detail), FCM deep-link payload fields, optional multipart `file` on create.  
 Phase 6: Incident-parity **multi-file assets/audio** on create + close evidence media; assign/close notify **SUPPORT + creator** into `notifications_notificationlog`.  
-Phase 7: **SLA / due dates**, SUPPORT/Super Admin reopen of `CLOSED`/`INVALID`, **email channel** for key events (create/assign/close/reopen + SLA).  
+Phase 7: **SLA / due dates**, SUPPORT/Super Admin reopen of `CLOSED`/`INVALID`. Ticket email channel is disabled (in-app NotificationLog / FCM only).  
 **Actions consolidation:** workflow ops (pickup / assign / transfer / resolve / invalidate / reopen / comment) use one JSON endpoint `POST /support/tickets/<id>/actions/`. **Create** and **close** remain separate multipart APIs (media). Detail GET embeds `activity` + `durations`.
 
 **Base path:** `/support/`  
@@ -308,7 +308,7 @@ Allowed from `OPEN` or `IN_PROGRESS` → `INVALID`. Reason is stored on the tick
 | SUPPORT / Super Admin | `CLOSED` / `INVALID` | `OPEN` or `IN_PROGRESS` (**comment required**); unassigned + `IN_PROGRESS` claims the acting agent |
 
 - Clears `resolved_at`; clears `closed_at` when reopening from `CLOSED`
-- Activity action: `REOPENED` (public); notifies creator / assignee / SUPPORT as needed + email
+- Activity action: `REOPENED` (public); notifies creator / assignee / SUPPORT as needed (in-app / FCM only; no email)
 - Rate limit scope: `support_reopen` (30/hour production)
 
 ```json
@@ -466,20 +466,20 @@ curl -X GET "http://127.0.0.1:8000/support/tickets/<id>/attachments/<attachment_
 
 Ticket events write `notifications.NotificationLog` rows (table `notifications_notificationlog`) and attempt FCM when device tokens exist via `support/notifications.py` → `notifications.services.notify_user`. Failures never break ticket APIs.
 
-**Email channel (Phase 7):** for create / assign / close / reopen / SLA warning / SLA breach, the same recipients also receive plain-text email via Django `EmailMessage` + `DEFAULT_FROM_EMAIL` (same SMTP stack as report emails). Email failures are logged only and never break ticket APIs.
+**Email:** ticket events do **not** send email. `support/email.py` remains in the tree but is unused by `support/notifications.py` (`EMAIL_EVENTS` is empty).
 
-| Event | `NotificationLog.type` | Recipients | Email |
-|-------|------------------------|------------|-------|
-| Ticket created | `support_ticket_created` | Active SUPPORT agents (excluding creator) | yes |
-| Pickup / assign / transfer | `support_ticket_assigned` | **Ticket creator AND active SUPPORT agents** (excludes acting agent) | yes |
-| Resolve | `support_ticket_resolved` | Ticket creator | no |
-| Close | `support_ticket_closed` | **Ticket creator AND active SUPPORT agents** (excludes acting agent) | yes |
-| Invalidate | `support_ticket_invalidated` | Ticket creator | no |
-| PUBLIC comment | `support_ticket_comment` | Other party (creator ↔ assignee) | no |
-| Attachment uploaded | `support_ticket_attachment` | Other party (creator ↔ assignee) | no |
-| Reopen | `support_ticket_reopened` | Creator (if not actor) + assignee + SUPPORT as needed | yes |
-| SLA approaching | `support_ticket_sla_warning` | Active SUPPORT agents (once per ticket) | yes |
-| SLA breached | `support_ticket_sla_breach` | Active SUPPORT agents (once per ticket) | yes |
+| Event | `NotificationLog.type` | Recipients | Channel |
+|-------|------------------------|------------|---------|
+| Ticket created | `support_ticket_created` | Active SUPPORT agents (excluding creator) | in-app / FCM |
+| Pickup / assign / transfer | `support_ticket_assigned` | **Ticket creator AND active SUPPORT agents** (excludes acting agent) | in-app / FCM |
+| Resolve | `support_ticket_resolved` | Ticket creator | in-app / FCM |
+| Close | `support_ticket_closed` | **Ticket creator AND active SUPPORT agents** (excludes acting agent) | in-app / FCM |
+| Refer back / invalidate | `support_ticket_referred_back` / `support_ticket_invalidated` | Ticket creator | in-app / FCM |
+| PUBLIC comment | `support_ticket_comment` | Other party (creator ↔ assignee) | in-app / FCM |
+| Attachment uploaded | `support_ticket_attachment` | Other party (creator ↔ assignee) | in-app / FCM |
+| Reopen | `support_ticket_reopened` | Creator (if not actor) + assignee + SUPPORT as needed | in-app / FCM |
+| SLA approaching | `support_ticket_sla_warning` | Active SUPPORT agents (once per ticket) | in-app / FCM |
+| SLA breached | `support_ticket_sla_breach` | Active SUPPORT agents (once per ticket) | in-app / FCM |
 
 Payload `data` always includes `ticket_id`, `ticket_number`, `subject`, `status`, `priority`, `due_at` (when set), plus mobile deep-link fields:
 
@@ -666,7 +666,7 @@ On create, `due_at` is set from priority defaults unless an explicit `due_at` is
 - Filters: `overdue=true` on my-list and SUPPORT queue
 - Dashboard totals: `overdue_active`, `due_soon_active` (due within 2 hours)
 
-**SLA notifications:** when SUPPORT loads the dashboard, approaching/breached active tickets are notified **once** each (`sla_warning_notified_at` / `sla_breach_notified_at`) via NotificationLog + email to SUPPORT agents.
+**SLA notifications:** when SUPPORT loads the dashboard, approaching/breached active tickets are notified **once** each (`sla_warning_notified_at` / `sla_breach_notified_at`) via NotificationLog / FCM to SUPPORT agents (no email).
 
 ---
 

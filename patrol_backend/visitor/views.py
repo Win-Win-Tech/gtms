@@ -19,6 +19,13 @@ from notifications.models import NotificationLog
 from notifications.services import notify_visitor_host_action, notify_visitor_pending
 from scheduler.models import Location
 
+from .audit_helpers import (
+    audit_visitor_attempt,
+    audit_visitor_failed,
+    audit_visitor_success,
+    ids_from_entry,
+    ids_from_request_data,
+)
 from .contact_details import contact_search_q
 from .exports import generate_visitor_excel, generate_visitor_pdf
 from .lookup_options import (
@@ -534,6 +541,11 @@ class VisitorCheckInView(APIView):
     @transaction.atomic
     def post(self, request):
         data = request.data
+        actor = request.user
+        action = "entry"
+        audit_ids = ids_from_request_data(data, actor=actor)
+        audit_visitor_attempt(action, actor=actor, **audit_ids)
+
         location_id, err = resolve_location_for_request(request, data.get("location_id"))
         if err:
             return Response({"error": err}, status=status.HTTP_400_BAD_REQUEST)
@@ -630,6 +642,10 @@ class VisitorCheckInView(APIView):
             except Exception:
                 entry = None
             if entry and entry.status != VisitorEntry.STATUS_REVERTED:
+                audit_ids.update(ids_from_entry(entry, actor=actor))
+                audit_visitor_failed(
+                    action, actor=actor, reason="not reverted", **audit_ids
+                )
                 return Response(
                     {"error": "Only reverted entries can be resubmitted"},
                     status=status.HTTP_400_BAD_REQUEST,
@@ -686,7 +702,10 @@ class VisitorCheckInView(APIView):
                 entry.save()
                 refresh_entry_qr_and_pass(entry, regenerate_token=False, save=True)
         except ImportError as exc:
+            audit_visitor_failed(action, actor=actor, reason="import", **audit_ids)
             return Response({"error": str(exc)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+        audit_ids.update(ids_from_entry(entry, actor=actor))
 
         _save_asset(entry, VisitorAsset.ASSET_VISITOR_PHOTO, request.FILES.get("visitor_photo"))
         _save_asset(entry, VisitorAsset.ASSET_ID_PROOF, request.FILES.get("id_proof"))
@@ -712,6 +731,9 @@ class VisitorCheckInView(APIView):
 
         if not _entry_has_asset(entry, VisitorAsset.ASSET_VISITOR_PHOTO):
             transaction.set_rollback(True)
+            audit_visitor_failed(
+                action, actor=actor, reason="visitor_photo required", **audit_ids
+            )
             return Response(
                 {
                     "error": (
@@ -723,6 +745,9 @@ class VisitorCheckInView(APIView):
             )
         if not _entry_has_asset(entry, VisitorAsset.ASSET_ID_PROOF):
             transaction.set_rollback(True)
+            audit_visitor_failed(
+                action, actor=actor, reason="id_proof required", **audit_ids
+            )
             return Response(
                 {
                     "error": (
@@ -743,6 +768,9 @@ class VisitorCheckInView(APIView):
             notify_visitor_pending(entry)
         payload = VisitorEntrySerializer(entry, context={"request": request}).data
         payload["returning_visitor"] = returning_visitor
+        audit_visitor_success(
+            action, actor=actor, **ids_from_entry(entry, actor=actor)
+        )
         return Response(
             payload,
             status=status.HTTP_201_CREATED,
@@ -760,19 +788,30 @@ class VisitorApproveView(APIView):
 
     @transaction.atomic
     def post(self, request, entry_id):
+        actor = request.user
+        action = "approve"
+        audit_ids = {"entry_id": entry_id, "user_id": getattr(actor, "id", None)}
+        audit_visitor_attempt(action, actor=actor, **audit_ids)
+
         try:
             entry = _base_entry_qs().select_for_update().get(id=entry_id)
         except VisitorEntry.DoesNotExist:
+            audit_visitor_failed(action, actor=actor, reason="not found", **audit_ids)
             return Response({"error": "Visitor entry not found"}, status=status.HTTP_404_NOT_FOUND)
 
+        audit_ids.update(ids_from_entry(entry, actor=actor))
+
         if not _can_access_entry(request, entry):
+            audit_visitor_failed(action, actor=actor, reason="forbidden", **audit_ids)
             return Response({"error": "Forbidden"}, status=status.HTTP_403_FORBIDDEN)
         if not _is_host_or_super(request, entry):
+            audit_visitor_failed(action, actor=actor, reason="not host", **audit_ids)
             return Response(
                 {"error": "Only the host can approve this entry"},
                 status=status.HTTP_403_FORBIDDEN,
             )
         if entry.status != VisitorEntry.STATUS_PENDING_APPROVAL:
+            audit_visitor_failed(action, actor=actor, reason="bad status", **audit_ids)
             return Response(
                 {"error": f"Cannot approve entry with status={entry.status}"},
                 status=status.HTTP_400_BAD_REQUEST,
@@ -788,6 +827,7 @@ class VisitorApproveView(APIView):
         if not _entry_has_asset(entry, VisitorAsset.ASSET_VISITOR_PHOTO) or not _entry_has_asset(
             entry, VisitorAsset.ASSET_ID_PROOF
         ):
+            audit_visitor_failed(action, actor=actor, reason="assets missing", **audit_ids)
             return Response(
                 {
                     "error": (
@@ -817,6 +857,9 @@ class VisitorApproveView(APIView):
             NotificationLog.TYPE_VISITOR_APPROVED,
             "Visitor approved",
             f"{visitor_name} was approved and checked in.",
+        )
+        audit_visitor_success(
+            action, actor=actor, **ids_from_entry(entry, actor=actor)
         )
         return Response(VisitorEntrySerializer(entry, context={"request": request}).data)
 
@@ -871,18 +914,28 @@ class VisitorCancelView(APIView):
 
     @transaction.atomic
     def post(self, request, entry_id):
+        actor = request.user
+        action = "reject"
+        audit_ids = {"entry_id": entry_id, "user_id": getattr(actor, "id", None)}
+        audit_visitor_attempt(action, actor=actor, **audit_ids)
+
         try:
             entry = _base_entry_qs().select_for_update().get(id=entry_id)
         except VisitorEntry.DoesNotExist:
+            audit_visitor_failed(action, actor=actor, reason="not found", **audit_ids)
             return Response({"error": "Visitor entry not found"}, status=status.HTTP_404_NOT_FOUND)
 
+        audit_ids.update(ids_from_entry(entry, actor=actor))
+
         if not _can_access_entry(request, entry):
+            audit_visitor_failed(action, actor=actor, reason="forbidden", **audit_ids)
             return Response({"error": "Forbidden"}, status=status.HTTP_403_FORBIDDEN)
 
         if entry.status in (
             VisitorEntry.STATUS_CHECKED_OUT,
             VisitorEntry.STATUS_CANCELLED,
         ):
+            audit_visitor_failed(action, actor=actor, reason="bad status", **audit_ids)
             return Response(
                 {"error": f"Cannot cancel entry with status={entry.status}"},
                 status=status.HTTP_400_BAD_REQUEST,
@@ -899,6 +952,9 @@ class VisitorCancelView(APIView):
             NotificationLog.TYPE_VISITOR_CANCELLED,
             "Visitor entry cancelled",
             f"{visitor_name} was cancelled / rejected.",
+        )
+        audit_visitor_success(
+            action, actor=actor, **ids_from_entry(entry, actor=actor)
         )
         return Response(VisitorEntrySerializer(entry, context={"request": request}).data)
 
@@ -1055,15 +1111,25 @@ class VisitorCheckOutView(APIView):
 
     @transaction.atomic
     def post(self, request, entry_id):
+        actor = request.user
+        action = "exit"
+        audit_ids = {"entry_id": entry_id, "user_id": getattr(actor, "id", None)}
+        audit_visitor_attempt(action, actor=actor, **audit_ids)
+
         try:
             entry = _base_entry_qs().select_for_update().get(id=entry_id)
         except VisitorEntry.DoesNotExist:
+            audit_visitor_failed(action, actor=actor, reason="not found", **audit_ids)
             return Response({"error": "Visitor entry not found"}, status=status.HTTP_404_NOT_FOUND)
 
+        audit_ids.update(ids_from_entry(entry, actor=actor))
+
         if not _can_access_entry(request, entry):
+            audit_visitor_failed(action, actor=actor, reason="forbidden", **audit_ids)
             return Response({"error": "Forbidden"}, status=status.HTTP_403_FORBIDDEN)
 
         if entry.status != VisitorEntry.STATUS_CHECKED_IN:
+            audit_visitor_failed(action, actor=actor, reason="bad status", **audit_ids)
             return Response(
                 {"error": f"Entry is not checked in (status={entry.status})"},
                 status=status.HTTP_400_BAD_REQUEST,
@@ -1078,6 +1144,9 @@ class VisitorCheckOutView(APIView):
         single_exit_photo = request.FILES.get("exit_photo") or request.FILES.get("checkout_image")
 
         if not exit_photos and not single_exit_photo:
+            audit_visitor_failed(
+                action, actor=actor, reason="exit_photo required", **audit_ids
+            )
             return Response(
                 {"error": "Checkout image (exit_photo) is required"},
                 status=status.HTTP_400_BAD_REQUEST,
@@ -1095,6 +1164,9 @@ class VisitorCheckOutView(APIView):
             _save_asset(entry, VisitorAsset.ASSET_EXIT_PHOTO, single_exit_photo)
 
         entry = _base_entry_qs().get(id=entry.id)
+        audit_visitor_success(
+            action, actor=actor, **ids_from_entry(entry, actor=actor)
+        )
         return Response(VisitorEntrySerializer(entry, context={"request": request}).data)
 
 

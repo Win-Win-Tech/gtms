@@ -51,6 +51,14 @@ from .advance_services import (
     validate_advance_recovery,
 )
 from .pdf_utils import build_simple_payslip_pdf_bytes
+from .audit_helpers import (
+    audit_payslip_attempt,
+    audit_payslip_failed,
+    audit_payslip_success,
+    ids_from_record,
+    ids_from_request_data,
+    short_failure_reason,
+)
 from decimal import Decimal
 
 
@@ -286,10 +294,51 @@ class PayslipTemplateViewSet(AdminOnlyMixin, viewsets.ModelViewSet):
         return qs
 
     def perform_create(self, serializer):
-        serializer.save(created_by=self.request.user, modified_by=self.request.user)
+        actor = self.request.user
+        has_logo = "company_logo" in serializer.validated_data
+        location = serializer.validated_data.get("location")
+        org_id = getattr(location, "id", None) if location is not None else None
+        action = "upload" if has_logo else "create"
+        audit_payslip_attempt(
+            action,
+            actor=actor,
+            template_id=None,
+            org_id=org_id,
+            has_logo=has_logo,
+        )
+        instance = serializer.save(created_by=actor, modified_by=actor)
+        audit_payslip_success(
+            action,
+            actor=actor,
+            template_id=getattr(instance, "id", None),
+            org_id=getattr(instance, "location_id", None) or org_id,
+            has_logo=bool(getattr(instance, "company_logo", None)),
+        )
 
     def perform_update(self, serializer):
-        serializer.save(modified_by=self.request.user)
+        actor = self.request.user
+        has_logo = "company_logo" in serializer.validated_data
+        instance = serializer.instance
+        org_id = getattr(instance, "location_id", None)
+        location = serializer.validated_data.get("location")
+        if location is not None:
+            org_id = getattr(location, "id", None)
+        action = "upload" if has_logo else "update"
+        audit_payslip_attempt(
+            action,
+            actor=actor,
+            template_id=getattr(instance, "id", None),
+            org_id=org_id,
+            has_logo=has_logo,
+        )
+        instance = serializer.save(modified_by=actor)
+        audit_payslip_success(
+            action,
+            actor=actor,
+            template_id=getattr(instance, "id", None),
+            org_id=getattr(instance, "location_id", None) or org_id,
+            has_logo=bool(getattr(instance, "company_logo", None)),
+        )
 
     def perform_destroy(self, instance):
         instance.is_deleted = True
@@ -906,13 +955,22 @@ class PayslipRecordViewSet(AdminOnlyMixin, viewsets.ModelViewSet):
 
     @action(detail=False, methods=["post"], url_path="generate")
     def generate(self, request):
+        actor = request.user
+        action = "generate"
+        audit_ids = ids_from_request_data(request.data, actor=actor)
+        audit_payslip_attempt(action, actor=actor, **audit_ids)
+
         serializer = PayslipGenerateSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data
+        audit_ids = ids_from_request_data(data, actor=actor)
 
         try:
             employee = User.objects.get(id=data["user_id"], is_deleted=False)
         except User.DoesNotExist:
+            audit_payslip_failed(
+                action, actor=actor, reason="employee not found", **audit_ids
+            )
             return Response({"error": "Employee not found"}, status=status.HTTP_404_NOT_FOUND)
 
         record, err, err_status = self._generate_for_user(
@@ -924,12 +982,33 @@ class PayslipRecordViewSet(AdminOnlyMixin, viewsets.ModelViewSet):
             advance_recovery=data.get("advance_recovery"),
         )
         if err:
+            audit_payslip_failed(
+                action,
+                actor=actor,
+                reason=short_failure_reason(err),
+                employee_id=getattr(employee, "id", None),
+                org_id=getattr(employee, "location_id", None),
+                month=data.get("month"),
+            )
             return Response(err, status=err_status)
 
+        audit_payslip_success(action, actor=actor, **ids_from_record(record, actor=actor))
         return Response(PayslipRecordSerializer(record).data, status=status.HTTP_201_CREATED)
 
     @action(detail=False, methods=["post"], url_path="generate-bulk")
     def generate_bulk(self, request):
+        actor = request.user
+        action = "generate-bulk"
+        audit_ids = ids_from_request_data(request.data, actor=actor)
+        audit_payslip_attempt(
+            action,
+            actor=actor,
+            month=audit_ids.get("month"),
+            org_id=audit_ids.get("org_id"),
+            generated_count=0,
+            skipped_count=0,
+        )
+
         serializer = PayslipBulkGenerateSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data
@@ -976,6 +1055,14 @@ class PayslipRecordViewSet(AdminOnlyMixin, viewsets.ModelViewSet):
             else:
                 generated.append(PayslipRecordSerializer(record).data)
 
+        audit_payslip_success(
+            action,
+            actor=actor,
+            month=data.get("month"),
+            org_id=data.get("location_id"),
+            generated_count=len(generated),
+            skipped_count=len(skipped),
+        )
         return Response(
             {
                 "generated_count": len(generated),
@@ -989,18 +1076,27 @@ class PayslipRecordViewSet(AdminOnlyMixin, viewsets.ModelViewSet):
 
     @action(detail=True, methods=["post"], url_path="mark-paid")
     def mark_paid(self, request, pk=None):
+        actor = request.user
+        action = "mark-paid"
         try:
             record = PayslipRecord.objects.get(pk=pk)
         except PayslipRecord.DoesNotExist:
+            audit_payslip_attempt(action, actor=actor, record_id=pk)
+            audit_payslip_failed(action, actor=actor, reason="not found", record_id=pk)
             return Response({"error": "Payslip record not found"}, status=status.HTTP_404_NOT_FOUND)
+
+        audit_ids = ids_from_record(record, actor=actor)
+        audit_payslip_attempt(action, actor=actor, **audit_ids)
 
         serializer = PayslipMarkPaidSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data
 
         if record.status == "PAID":
+            audit_payslip_failed(action, actor=actor, reason="already paid", **audit_ids)
             return Response({"error": "Payslip is already marked as PAID"}, status=status.HTTP_400_BAD_REQUEST)
         if record.status != "APPROVED":
+            audit_payslip_failed(action, actor=actor, reason="not approved", **audit_ids)
             return Response({"error": "Only APPROVED payslip can be marked as PAID"}, status=status.HTTP_400_BAD_REQUEST)
 
         record.paid_amount = data["paid_amount"]
@@ -1013,22 +1109,32 @@ class PayslipRecordViewSet(AdminOnlyMixin, viewsets.ModelViewSet):
         self._save_pdf_snapshot(record)
         record.save()
 
+        audit_payslip_success(action, actor=actor, **ids_from_record(record, actor=actor))
         return Response(PayslipRecordSerializer(record).data, status=status.HTTP_200_OK)
 
     @action(detail=True, methods=["post"], url_path="approve")
     def approve(self, request, pk=None):
+        actor = request.user
+        action = "approve"
         try:
             record = PayslipRecord.objects.get(pk=pk)
         except PayslipRecord.DoesNotExist:
+            audit_payslip_attempt(action, actor=actor, record_id=pk)
+            audit_payslip_failed(action, actor=actor, reason="not found", record_id=pk)
             return Response({"error": "Payslip record not found"}, status=status.HTTP_404_NOT_FOUND)
+
+        audit_ids = ids_from_record(record, actor=actor)
+        audit_payslip_attempt(action, actor=actor, **audit_ids)
 
         serializer = PayslipApproveSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data
 
         if record.status == "PAID":
+            audit_payslip_failed(action, actor=actor, reason="already paid", **audit_ids)
             return Response({"error": "PAID payslip cannot be approved again"}, status=status.HTTP_400_BAD_REQUEST)
         if record.status == "APPROVED":
+            audit_payslip_failed(action, actor=actor, reason="already approved", **audit_ids)
             return Response({"error": "Payslip is already APPROVED"}, status=status.HTTP_400_BAD_REQUEST)
 
         record.status = "APPROVED"
@@ -1038,6 +1144,7 @@ class PayslipRecordViewSet(AdminOnlyMixin, viewsets.ModelViewSet):
             record.notes = data.get("notes")
         self._save_pdf_snapshot(record)
         record.save()
+        audit_payslip_success(action, actor=actor, **ids_from_record(record, actor=actor))
         return Response(PayslipRecordSerializer(record).data, status=status.HTTP_200_OK)
 
     @action(detail=True, methods=["post"], url_path="reopen")
@@ -1046,18 +1153,27 @@ class PayslipRecordViewSet(AdminOnlyMixin, viewsets.ModelViewSet):
         Move APPROVED back to DRAFT.
         PAID records remain locked.
         """
+        actor = request.user
+        action = "reopen"
         try:
             record = PayslipRecord.objects.get(pk=pk)
         except PayslipRecord.DoesNotExist:
+            audit_payslip_attempt(action, actor=actor, record_id=pk)
+            audit_payslip_failed(action, actor=actor, reason="not found", record_id=pk)
             return Response({"error": "Payslip record not found"}, status=status.HTTP_404_NOT_FOUND)
+
+        audit_ids = ids_from_record(record, actor=actor)
+        audit_payslip_attempt(action, actor=actor, **audit_ids)
 
         serializer = PayslipReopenSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data
 
         if record.status == "PAID":
+            audit_payslip_failed(action, actor=actor, reason="cannot reopen", **audit_ids)
             return Response({"error": "PAID payslip cannot be reopened"}, status=status.HTTP_400_BAD_REQUEST)
         if record.status == "DRAFT":
+            audit_payslip_failed(action, actor=actor, reason="already draft", **audit_ids)
             return Response({"error": "Payslip is already in DRAFT"}, status=status.HTTP_400_BAD_REQUEST)
 
         record.status = "DRAFT"
@@ -1067,6 +1183,7 @@ class PayslipRecordViewSet(AdminOnlyMixin, viewsets.ModelViewSet):
             record.notes = data.get("notes")
         self._save_pdf_snapshot(record)
         record.save()
+        audit_payslip_success(action, actor=actor, **ids_from_record(record, actor=actor))
         return Response(PayslipRecordSerializer(record).data, status=status.HTTP_200_OK)
 
     @action(detail=True, methods=["get"], url_path="download")

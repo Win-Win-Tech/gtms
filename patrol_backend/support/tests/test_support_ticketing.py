@@ -1457,7 +1457,7 @@ class SupportTicketingPhase6MediaNotifyTests(TestCase):
 
 
 class SupportTicketingPhase7SlaReopenEmailTests(TestCase):
-    """Phase 7: SLA due dates, CLOSED/INVALID reopen, email channel."""
+    """Phase 7: SLA due dates, CLOSED/INVALID reopen; ticket email disabled."""
 
     def setUp(self):
         self.client = APIClient()
@@ -1640,55 +1640,70 @@ class SupportTicketingPhase7SlaReopenEmailTests(TestCase):
             str(reopen_inv.data["data"]["current_assignee"]), str(self.super_admin.id)
         )
 
-    def test_email_sent_on_create_assign_close_reopen(self):
+    def test_no_email_on_create_assign_close_reopen_in_app_only(self):
         mail.outbox.clear()
-        res = self._create(self.requester, subject="Email channel")
+        res = self._create(self.requester, subject="No email channel")
         self.assertEqual(res.status_code, status.HTTP_201_CREATED, res.data)
         ticket_id = res.data["data"]["id"]
-        create_subjects = [m.subject for m in mail.outbox]
+        self.assertEqual(mail.outbox, [])
         self.assertTrue(
-            any("New support ticket" in s for s in create_subjects),
-            create_subjects,
+            NotificationLog.objects.filter(
+                type=TYPE_TICKET_CREATED, user=self.support_a
+            ).exists()
+            or NotificationLog.objects.filter(
+                type=TYPE_TICKET_CREATED, user=self.support_b
+            ).exists()
         )
 
-        mail.outbox.clear()
         self.client.force_authenticate(user=self.support_a)
         pickup = self.client.post(
             f"/support/tickets/{ticket_id}/pickup/", {}, format="json"
         )
         self.assertEqual(pickup.status_code, status.HTTP_200_OK, pickup.data)
+        self.assertEqual(mail.outbox, [])
         self.assertTrue(
-            any("assigned" in (m.subject or "").lower() for m in mail.outbox),
-            [m.subject for m in mail.outbox],
+            NotificationLog.objects.filter(
+                type=TYPE_TICKET_ASSIGNED, user=self.requester
+            ).exists()
         )
 
-        self.client.post(
+        resolve = self.client.post(
             f"/support/tickets/{ticket_id}/resolve/",
             {"summary": "Done"},
             format="json",
         )
-        mail.outbox.clear()
+        self.assertEqual(resolve.status_code, status.HTTP_200_OK, resolve.data)
+        self.assertEqual(mail.outbox, [])
+        self.assertTrue(
+            NotificationLog.objects.filter(
+                type=TYPE_TICKET_RESOLVED, user=self.requester
+            ).exists()
+        )
+
         close = self.client.post(
             f"/support/tickets/{ticket_id}/close/",
             {"comment": "Closing"},
             format="json",
         )
         self.assertEqual(close.status_code, status.HTTP_200_OK, close.data)
+        self.assertEqual(mail.outbox, [])
         self.assertTrue(
-            any("closed" in (m.subject or "").lower() for m in mail.outbox),
-            [m.subject for m in mail.outbox],
+            NotificationLog.objects.filter(
+                type=TYPE_TICKET_CLOSED, user=self.requester
+            ).exists()
         )
 
-        mail.outbox.clear()
         reopen = self.client.post(
             f"/support/tickets/{ticket_id}/reopen/",
-            {"comment": "Reopen for email test"},
+            {"comment": "Reopen in-app only"},
             format="json",
         )
         self.assertEqual(reopen.status_code, status.HTTP_200_OK, reopen.data)
+        self.assertEqual(mail.outbox, [])
         self.assertTrue(
-            any("reopened" in (m.subject or "").lower() for m in mail.outbox),
-            [m.subject for m in mail.outbox],
+            NotificationLog.objects.filter(
+                type=TYPE_TICKET_REOPENED, user=self.requester
+            ).exists()
         )
 
 
