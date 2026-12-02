@@ -432,7 +432,7 @@ CELERY_BEAT_SCHEDULE = {
 # Approach 1 API Audit Logger (flag OFF until enable phase)
 # =====================================================
 # Flip to True after migrate audit + Celery are ready. Env override still wins if set.
-AUDIT_API_LOGGING_ENABLED = True  # set True to enable Approach 1 API audit logging
+AUDIT_API_LOGGING_ENABLED = False  # set True to enable Approach 1 API audit logging
 # Optional env override:
 _audit_api_logging_env = os.getenv("AUDIT_API_LOGGING_ENABLED", "").lower()
 if _audit_api_logging_env in ("1", "true", "yes"):
