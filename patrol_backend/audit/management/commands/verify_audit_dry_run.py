@@ -2008,17 +2008,13 @@ class Command(BaseCommand):
             clear_request_audit()
 
     def _check_enable_prep_guards(self) -> None:
-        """Phase 19: flag off, GlobalAuditLog untouched, ticket email still disabled."""
-        import inspect
-
-        from dashboard.models import GlobalAuditLog
+        """Phase 19: flag off, GlobalAuditLog removed, ticket email still disabled."""
+        import dashboard.models as dashboard_models
         from support import notifications as support_notifications
         from support import email as support_email
 
         assert settings.AUDIT_API_LOGGING_ENABLED is False
-        assert inspect.isclass(GlobalAuditLog)
-        # GlobalAuditLog must remain a dashboard model (not replaced/removed).
-        assert GlobalAuditLog.__module__ == "dashboard.models"
+        assert not hasattr(dashboard_models, "GlobalAuditLog")
         assert support_notifications.EMAIL_EVENTS == frozenset()
         # email helpers exist but must not be imported by notify paths.
         notify_src = open(support_notifications.__file__, encoding="utf-8").read()

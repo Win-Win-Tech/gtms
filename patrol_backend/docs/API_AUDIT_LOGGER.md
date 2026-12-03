@@ -1,6 +1,6 @@
 # API Audit Logger (Approach 1)
 
-Request-centric audit for Smart Patrol HTTP APIs: device registry, one API ledger row per call, and optional in-request debug steps. This is **separate** from `dashboard.GlobalAuditLog` (model change history) — do not conflate or disable GlobalAuditLog when enabling this feature.
+Request-centric audit for Smart Patrol HTTP APIs: device registry, one API ledger row per call, and optional in-request debug steps. The legacy `dashboard.GlobalAuditLog` (AttendanceCheckin signal writers) has been removed; use this Approach-1 `audit` app for API audit.
 
 ## Feature flag
 
@@ -68,6 +68,26 @@ Clients **do not** need a new API version. Headers are optional; missing device 
 | `X-App-Version` | App / web build version |
 
 CORS allows the request headers above and exposes `X-Request-ID` for browser clients.
+
+### Web client (`gtms_frontend`)
+
+The shared axios client (`src/api/client.js`) attaches the headers above on **every** API request via `src/utils/auditClientHeaders.js`:
+
+- `X-Client-Type: web`, `X-Platform: Web`
+- `X-Device-ID`: stable UUID in `localStorage` key `gtms_web_device_id`
+- `X-App-Version`: `WEB_APP_VERSION` from `src/config/config.js`
+- `X-Browser-Name` / `X-Browser-Version` / `X-OS-Version`: lightweight `navigator.userAgent` parse
+
+### Super-Admin read APIs + UI
+
+| Endpoint | Access | Purpose |
+|---|---|---|
+| `GET /audit/logs/` | Super Admin | Paginated list (`page`, `page_size` ≤ 50). Filters: `request_id`, `user_id`, `user`/`user_email`, `employee_code`/`employee_id` (icontains on `User.employee_code`), `http_method`, `status_code` (exact or `2xx`/`4xx`/`5xx`), `endpoint` (icontains), `ip_address`, `date_from`/`date_to`, `client_type`, `device_id`. Response includes `audit_logging_enabled`. |
+| `GET /audit/logs/<request_id>/` | Super Admin | Detail: sanitized req/res payloads + ordered `execution_debug_logs` + device summary |
+
+Web UI: Super Admin menu **Audit Logs** → `/audit-logs` (list/filter + detail dialog with Request / Response / Timeline). SUPPORT and other roles cannot access these APIs or the screen.
+
+No write/update/delete APIs — ledger is append-only.
 
 ## Safety
 

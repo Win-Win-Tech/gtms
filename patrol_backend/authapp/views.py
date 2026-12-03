@@ -464,6 +464,9 @@ class LoginView(APIView):
             )
             user = authenticate(request, email=email, password=password)
             if user:
+                # So post-view audit flush / device upsert see the actor (JWT login
+                # does not go through session AuthenticationMiddleware).
+                request.user = user
                 refresh = RefreshToken.for_user(user)
                 audit_print(
                     "login success",
@@ -589,6 +592,147 @@ class RefreshTokenView(APIView):
                 },
             )
             return Response(api_response("error", str(e), None, status.HTTP_500_INTERNAL_SERVER_ERROR))
+
+
+class LogoutView(APIView):
+    """
+    POST /auth/logout/ — logout for audit + optional refresh blacklist.
+
+    Preferred: Bearer access token (JWTAuthentication) so ApiAuditMiddleware
+    records USER. If access is expired, a valid refresh / refresh_token in the
+    body is accepted so 401-teardown paths can still audit + blacklist.
+    Blacklists when simplejwt token_blacklist is available; otherwise no-ops.
+    """
+
+    permission_classes = [permissions.AllowAny]
+
+    def post(self, request):
+        refresh_raw = request.data.get("refresh_token") or request.data.get("refresh")
+        blacklisted = False
+        user = None
+
+        try:
+            auth_user = getattr(request, "user", None)
+            if auth_user is not None and getattr(auth_user, "is_authenticated", False):
+                user = auth_user
+
+            refresh_obj = None
+            if refresh_raw:
+                try:
+                    refresh_obj = RefreshToken(refresh_raw)
+                except TokenError:
+                    refresh_obj = None
+                    if user is None:
+                        audit_print(
+                            "logout failed: invalid refresh and no access user",
+                            level="WARN",
+                            context={},
+                        )
+                        return Response(
+                            api_response(
+                                "error",
+                                "Authentication required",
+                                None,
+                                status.HTTP_401_UNAUTHORIZED,
+                            )
+                        )
+
+            if user is None and refresh_obj is not None:
+                token_user_id = refresh_obj.payload.get("user_id")
+                if not token_user_id:
+                    return Response(
+                        api_response(
+                            "error",
+                            "Authentication required",
+                            None,
+                            status.HTTP_401_UNAUTHORIZED,
+                        )
+                    )
+                try:
+                    user = User.objects.get(id=token_user_id, is_deleted=False)
+                except User.DoesNotExist:
+                    return Response(
+                        api_response(
+                            "error",
+                            "User not found",
+                            None,
+                            status.HTTP_401_UNAUTHORIZED,
+                        )
+                    )
+
+            if user is None:
+                audit_print(
+                    "logout failed: missing credentials",
+                    level="WARN",
+                    context={},
+                )
+                return Response(
+                    api_response(
+                        "error",
+                        "Authentication required",
+                        None,
+                        status.HTTP_401_UNAUTHORIZED,
+                    )
+                )
+
+            # Ensure middleware flush sees the actor (mirrors LoginView).
+            request.user = user
+
+            if refresh_obj is not None:
+                token_user_id = refresh_obj.payload.get("user_id")
+                if token_user_id is not None and str(token_user_id) != str(user.id):
+                    audit_print(
+                        "logout: refresh token user mismatch (ignored)",
+                        level="WARN",
+                        context={"user_id": str(user.id)},
+                    )
+                else:
+                    blacklist_fn = getattr(refresh_obj, "blacklist", None)
+                    if callable(blacklist_fn):
+                        try:
+                            blacklist_fn()
+                            blacklisted = True
+                        except Exception as bl_err:
+                            # token_blacklist app not installed / already blacklisted
+                            audit_print(
+                                "logout: refresh blacklist skipped",
+                                level="INFO",
+                                context={
+                                    "user_id": str(user.id),
+                                    "reason": str(bl_err)[:160],
+                                },
+                            )
+
+            audit_print(
+                "logout success",
+                level="INFO",
+                context={
+                    "user_id": str(user.id),
+                    "email": getattr(user, "email", None),
+                    "refresh_blacklisted": blacklisted,
+                },
+            )
+            return Response(
+                api_response(
+                    "success",
+                    "Logout successful",
+                    {"refresh_blacklisted": blacklisted},
+                    status.HTTP_200_OK,
+                )
+            )
+        except Exception as e:
+            audit_print(
+                "logout failed: unexpected error",
+                level="ERROR",
+                context={
+                    "user_id": str(getattr(user, "id", None)) if user is not None else None,
+                    "error": str(e)[:200],
+                },
+            )
+            return Response(
+                api_response("error", str(e), None, status.HTTP_500_INTERNAL_SERVER_ERROR)
+            )
+
 
 # 3. List users with search and filter
 class UserListView(generics.ListAPIView):

@@ -181,48 +181,6 @@ class CheckInLog(models.Model):
         return f"{self.guard} - {self.type} (auto={self.is_auto_checkout}) @ {self.timestamp}"
 
 
-class GlobalAuditLog(models.Model):
-    EVENT_CHOICES = [
-        ("create", "Create"),
-        ("update", "Update"),
-        ("delete", "Delete"),
-    ]
-
-    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
-    app_label = models.CharField(max_length=100, db_index=True)
-    model_name = models.CharField(max_length=120, db_index=True)
-    object_pk = models.CharField(max_length=100, db_index=True)
-    event_type = models.CharField(max_length=10, choices=EVENT_CHOICES, db_index=True)
-
-    # requested for fast scoped queries
-    location_id = models.UUIDField(null=True, blank=True, db_index=True)
-
-    old_data = models.JSONField(null=True, blank=True)
-    new_data = models.JSONField(null=True, blank=True)
-    changed_fields = models.JSONField(null=True, blank=True)
-
-    changed_by = models.ForeignKey(
-        settings.AUTH_USER_MODEL,
-        on_delete=models.SET_NULL,
-        null=True,
-        blank=True,
-        related_name="global_audit_logs",
-    )
-    changed_on = models.DateTimeField(auto_now_add=True, db_index=True)
-    source = models.CharField(max_length=30, default="api", db_index=True)  # api/system/celery/unknown
-
-    class Meta:
-        ordering = ["-changed_on"]
-        indexes = [
-            models.Index(fields=["app_label", "model_name", "object_pk"]),
-            models.Index(fields=["location_id", "changed_on"]),
-            models.Index(fields=["event_type", "changed_on"]),
-        ]
-
-    def __str__(self):
-        return f"{self.app_label}.{self.model_name}:{self.object_pk} [{self.event_type}]"
-
-
 class AttendanceWeekOff(models.Model):
     """
     Stored week-off marks (W) per user (user_id), location (location_id), and calendar date.
