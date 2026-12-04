@@ -24,6 +24,7 @@ from .views_v5 import (
     UserListViewV5,
     UserUpdateViewV5,
 )
+from .session_views import AuthLoginSessionDetailView, AuthLoginSessionListView
 
 router = DefaultRouter()
 router.register(r'auth/roles', RoleViewSet, basename='roles')
@@ -36,6 +37,12 @@ urlpatterns = [
     path('auth/mobile/consent/', MobileConsentView.as_view(), name='mobile_consent_alias'),
     path('auth/login/', LoginView.as_view(), name='login_user'),
     path('auth/logout/', LogoutView.as_view(), name='logout_user'),
+    path('auth/sessions/', AuthLoginSessionListView.as_view(), name='auth_sessions_list'),
+    path(
+        'auth/sessions/<uuid:id>/',
+        AuthLoginSessionDetailView.as_view(),
+        name='auth_sessions_detail',
+    ),
     path('auth/refresh-token/', RefreshTokenView.as_view(), name='refresh_token'),
     path('auth/users/<uuid:id>/detail/', UserDetailView.as_view(), name='user_detail'),
     path('auth/users/list/', UserListView.as_view(), name='list_users'),

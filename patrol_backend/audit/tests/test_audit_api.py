@@ -124,6 +124,33 @@ class AuditLogApiTests(APITestCase):
         res = self.client.get("/audit/logs/", {"employee_code": "NOPE"})
         self.assertEqual(len(res.json()["data"]), 0)
 
+        res = self.client.get("/audit/logs/", {"request_id": str(self.rid)})
+        self.assertEqual(len(res.json()["data"]), 1)
+
+        res = self.client.get("/audit/logs/", {"request_id": str(uuid.uuid4())})
+        self.assertEqual(len(res.json()["data"]), 0)
+
+        res = self.client.get("/audit/logs/", {"status_code": "200"})
+        self.assertEqual(len(res.json()["data"]), 1)
+
+        res = self.client.get("/audit/logs/", {"http_method": "GET"})
+        self.assertEqual(len(res.json()["data"]), 1)
+
+        res = self.client.get("/audit/logs/", {"http_method": "POST"})
+        self.assertEqual(len(res.json()["data"]), 0)
+
+    def test_list_returns_full_endpoint_string(self):
+        """API list returns full endpoint; UI truncates for display only."""
+        long_endpoint = "/support/tickets/?status=open&assignee=emp-1&q=" + ("x" * 80)
+        self.log.endpoint = long_endpoint[:512]
+        self.log.save(update_fields=["endpoint"])
+        self.client.force_authenticate(user=self.super_admin)
+        res = self.client.get("/audit/logs/")
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        row = res.json()["data"][0]
+        self.assertEqual(row["endpoint"], self.log.endpoint)
+        self.assertIn("?", row["endpoint"])
+
     def test_detail_ok(self):
         self.client.force_authenticate(user=self.super_admin)
         res = self.client.get(f"/audit/logs/{self.rid}/")

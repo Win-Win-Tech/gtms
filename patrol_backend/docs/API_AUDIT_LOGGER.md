@@ -69,6 +69,50 @@ Clients **do not** need a new API version. Headers are optional; missing device 
 
 CORS allows the request headers above and exposes `X-Request-ID` for browser clients.
 
+Headers are **optional for API success**; missing device headers still produce an API ledger row with `user_device = null`. Send them for device attribution and (when enabled) auth session pairing quality. See [AUTH_SESSIONS.md](./AUTH_SESSIONS.md) for the independent `AUTH_SESSION_LOGGING_ENABLED` login-session ledger. Mobile team one-pager: [MOBILE_LOGOUT_AND_AUDIT_HEADERS.md](./MOBILE_LOGOUT_AND_AUDIT_HEADERS.md).
+
+### Example curls (Approach-1 audit + session-friendly headers)
+
+**Login**
+
+```bash
+curl -s -X POST "http://localhost:8000/auth/login/" \
+  -H "Content-Type: application/json" \
+  -H "X-Client-Type: web" \
+  -H "X-Platform: Web" \
+  -H "X-Device-ID: web-stable-uuid" \
+  -H "X-App-Version: gtms-web-1.0.0" \
+  -H "X-Browser-Name: Chrome" \
+  -H "X-Browser-Version: 120.0.0" \
+  -H "X-OS-Version: Windows NT 10.0" \
+  -d "{\"email\":\"user@example.com\",\"password\":\"secret\"}"
+```
+
+**Logout** (also send `logout_reason` when auth sessions are enabled)
+
+```bash
+curl -s -X POST "http://localhost:8000/auth/logout/" \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer <access>" \
+  -H "X-Client-Type: web" \
+  -H "X-Platform: Web" \
+  -H "X-Device-ID: web-stable-uuid" \
+  -H "X-App-Version: gtms-web-1.0.0" \
+  -d "{\"refresh\":\"<refresh>\",\"logout_reason\":\"manual_logout\"}"
+```
+
+**Normal authenticated API call**
+
+```bash
+curl -s "http://localhost:8000/support/tickets/" \
+  -H "Authorization: Bearer <access>" \
+  -H "X-Client-Type: mobile" \
+  -H "X-Platform: Android" \
+  -H "X-Device-ID: android-stable-id" \
+  -H "X-App-Version: 2.4.1" \
+  -H "X-OS-Version: 14"
+```
+
 ### Web client (`gtms_frontend`)
 
 The shared axios client (`src/api/client.js`) attaches the headers above on **every** API request via `src/utils/auditClientHeaders.js`:
@@ -115,6 +159,7 @@ No write/update/delete APIs — ledger is append-only.
 - Migrate: `python manage.py migrate audit`
 - Verify without DB writes: `python manage.py verify_audit_dry_run`
 - Enable on staging first, smoke critical flows, then production.
+- Full QA matrix (auto vs manual): [AUDIT_LOG_TEST_CASES.md](./AUDIT_LOG_TEST_CASES.md).
 
 ## Developer helper
 

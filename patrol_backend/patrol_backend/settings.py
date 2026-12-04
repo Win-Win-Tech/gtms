@@ -431,7 +431,7 @@ CELERY_BEAT_SCHEDULE = {
 # Approach 1 API Audit Logger (flag OFF until enable phase)
 # =====================================================
 # Flip to True after migrate audit + Celery are ready. Env override still wins if set.
-AUDIT_API_LOGGING_ENABLED = False  # set True to enable Approach 1 API audit logging
+AUDIT_API_LOGGING_ENABLED = True  # set True to enable Approach 1 API audit logging
 # Optional env override:
 _audit_api_logging_env = os.getenv("AUDIT_API_LOGGING_ENABLED", "").lower()
 if _audit_api_logging_env in ("1", "true", "yes"):
@@ -452,6 +452,19 @@ AUDIT_SKIP_PATH_PREFIXES = (
     "/admin/jsi18n/",
     "/favicon.ico",
 )
+
+# =====================================================
+# Auth Login Sessions (Option B) — independent of API audit flag
+# =====================================================
+# When True: successful login opens an auth_sessions row; logout closes it.
+# When False: login/logout behave exactly as today (no session DB writes).
+# Session write/close errors never break login/logout (fail-open).
+AUTH_SESSION_LOGGING_ENABLED = False  # set True to enable auth login session ledger
+_auth_session_logging_env = os.getenv("AUTH_SESSION_LOGGING_ENABLED", "").lower()
+if _auth_session_logging_env in ("1", "true", "yes"):
+    AUTH_SESSION_LOGGING_ENABLED = True
+elif _auth_session_logging_env in ("0", "false", "no"):
+    AUTH_SESSION_LOGGING_ENABLED = False
 
 # Use Django DB backend for Celery Beat schedule (recommended for production)
 # CELERY_BEAT_SCHEDULER = 'django_celery_beat.schedulers:DatabaseScheduler'  # Commented out to use simple scheduler

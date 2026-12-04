@@ -21,6 +21,7 @@ from .serializers import (
 from patrol_backend.utils.response import api_response
 from django.forms.models import model_to_dict
 from audit.context import audit_print
+from .session_logging import close_login_session, open_login_session
 
 
 def build_login_user_payload(request, user):
@@ -468,6 +469,8 @@ class LoginView(APIView):
                 # does not go through session AuthenticationMiddleware).
                 request.user = user
                 refresh = RefreshToken.for_user(user)
+                # Optional auth_sessions row (flag-gated, fail-open).
+                open_login_session(request=request, user=user, refresh=refresh)
                 audit_print(
                     "login success",
                     level="INFO",
@@ -702,6 +705,19 @@ class LogoutView(APIView):
                                     "reason": str(bl_err)[:160],
                                 },
                             )
+
+            # Optional auth_sessions close (flag-gated, fail-open).
+            logout_reason = (
+                request.data.get("logout_reason")
+                or request.data.get("end_reason")
+                or "unknown"
+            )
+            close_login_session(
+                request=request,
+                user=user,
+                refresh=refresh_obj,
+                end_reason=logout_reason,
+            )
 
             audit_print(
                 "logout success",

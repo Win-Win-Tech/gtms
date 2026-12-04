@@ -243,3 +243,100 @@ def propagate_new_global_role(sender, instance, created, **kwargs):
                     'pages': instance.pages
                 }
             )
+
+
+class AuthLoginSession(models.Model):
+    """
+    Optional login/logout session ledger (Option B).
+
+    Rows are written only when AUTH_SESSION_LOGGING_ENABLED is True.
+    Never stores raw access/refresh tokens — only refresh_jti for pairing.
+    No request_id (that belongs to Approach-1 ApiAuditLog only).
+    """
+
+    END_MANUAL_LOGOUT = "manual_logout"
+    END_TOKEN_EXPIRE = "token_expire"
+    END_CLIENT_TEARDOWN = "client_teardown"
+    END_SUPERSEDED = "superseded"
+    END_EXPIRED_UNCLOSED = "expired_unclosed"
+    END_UNKNOWN = "unknown"
+    END_REASON_CHOICES = (
+        (END_MANUAL_LOGOUT, "Manual logout"),
+        (END_TOKEN_EXPIRE, "Token expire"),
+        (END_CLIENT_TEARDOWN, "Client teardown"),
+        (END_SUPERSEDED, "Superseded"),
+        (END_EXPIRED_UNCLOSED, "Expired unclosed"),
+        (END_UNKNOWN, "Unknown"),
+    )
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="auth_login_sessions",
+    )
+    # Snapshots at login time (survive user edits / soft-delete)
+    employee_code = models.CharField(max_length=64, blank=True, default="")
+    email = models.CharField(max_length=255, blank=True, default="")
+    name = models.CharField(max_length=255, blank=True, default="")
+    role = models.CharField(max_length=32, blank=True, default="")
+
+    logged_in_at = models.DateTimeField()
+    logged_out_at = models.DateTimeField(null=True, blank=True)
+    end_reason = models.CharField(
+        max_length=32,
+        choices=END_REASON_CHOICES,
+        blank=True,
+        default="",
+    )
+
+    client_type = models.CharField(max_length=16, blank=True, default="")
+    device_id = models.CharField(max_length=255, blank=True, default="")
+    platform = models.CharField(max_length=32, blank=True, default="")
+    app_version = models.CharField(max_length=64, blank=True, default="")
+    ip_address = models.GenericIPAddressField(null=True, blank=True)
+
+    user_device = models.ForeignKey(
+        "audit.UserDevice",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="auth_login_sessions",
+    )
+    # Pair logout / blacklist to this session — never store raw tokens.
+    refresh_jti = models.CharField(max_length=64, blank=True, default="", db_index=True)
+
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "auth_sessions"
+        ordering = ["-logged_in_at"]
+        indexes = [
+            models.Index(fields=["user", "logged_in_at"], name="auth_sess_user_login_idx"),
+            models.Index(
+                fields=["employee_code", "logged_in_at"],
+                name="auth_sess_emp_login_idx",
+            ),
+            # Open-session lookups: same user+device still open (logged_out_at IS NULL)
+            models.Index(
+                fields=["user", "device_id", "logged_out_at"],
+                name="auth_sess_open_lookup_idx",
+            ),
+        ]
+
+    def __str__(self):
+        state = "open" if self.logged_out_at is None else "closed"
+        return f"{self.email or self.user_id} [{state}] {self.logged_in_at}"
+
+    @property
+    def is_open(self):
+        return self.logged_out_at is None
+
+    @property
+    def duration_seconds(self):
+        if self.logged_out_at is None or self.logged_in_at is None:
+            return None
+        return max(0, int((self.logged_out_at - self.logged_in_at).total_seconds()))
