@@ -120,6 +120,7 @@ CORS_ALLOW_HEADERS = list(_CORS_DEFAULT_HEADERS) + [
     "x-browser-name",
     "x-browser-version",
     "x-app-version",
+    "x-timezone",
 ]
 CORS_EXPOSE_HEADERS = [
     "x-request-id",

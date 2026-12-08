@@ -1,6 +1,7 @@
 from rest_framework import serializers
 
 from .models import ApiAuditLog, ExecutionDebugLog, UserDevice
+from .timezone_utils import to_client_iso
 
 
 class AuditUserBriefSerializer(serializers.Serializer):
@@ -26,6 +27,8 @@ class AuditDeviceSummarySerializer(serializers.ModelSerializer):
 
 
 class ExecutionDebugLogSerializer(serializers.ModelSerializer):
+    created_at = serializers.SerializerMethodField()
+
     class Meta:
         model = ExecutionDebugLog
         fields = (
@@ -38,6 +41,9 @@ class ExecutionDebugLogSerializer(serializers.ModelSerializer):
             "message",
             "context_data",
         )
+
+    def get_created_at(self, obj):
+        return to_client_iso(obj.created_at, self.context.get("client_tz"))
 
 
 def _user_brief(user):
@@ -58,6 +64,18 @@ def _employee_code(user):
     return code or None
 
 
+def _organization_brief(user):
+    if user is None:
+        return None
+    loc = getattr(user, "location", None)
+    if loc is None:
+        return None
+    return {
+        "id": getattr(loc, "id", None),
+        "name": getattr(loc, "name", None) or "",
+    }
+
+
 def _device_summary(device):
     if device is None:
         return None
@@ -67,7 +85,9 @@ def _device_summary(device):
 class ApiAuditLogListSerializer(serializers.ModelSerializer):
     user = serializers.SerializerMethodField()
     employee_code = serializers.SerializerMethodField()
+    organization = serializers.SerializerMethodField()
     device = serializers.SerializerMethodField()
+    created_at = serializers.SerializerMethodField()
 
     class Meta:
         model = ApiAuditLog
@@ -80,15 +100,22 @@ class ApiAuditLogListSerializer(serializers.ModelSerializer):
             "duration_ms",
             "user",
             "employee_code",
+            "organization",
             "ip_address",
             "device",
         )
+
+    def get_created_at(self, obj):
+        return to_client_iso(obj.created_at, self.context.get("client_tz"))
 
     def get_user(self, obj):
         return _user_brief(obj.user)
 
     def get_employee_code(self, obj):
         return _employee_code(obj.user)
+
+    def get_organization(self, obj):
+        return _organization_brief(obj.user)
 
     def get_device(self, obj):
         return _device_summary(obj.user_device)
@@ -97,8 +124,10 @@ class ApiAuditLogListSerializer(serializers.ModelSerializer):
 class ApiAuditLogDetailSerializer(serializers.ModelSerializer):
     user = serializers.SerializerMethodField()
     employee_code = serializers.SerializerMethodField()
+    organization = serializers.SerializerMethodField()
     device = serializers.SerializerMethodField()
     debug_steps = serializers.SerializerMethodField()
+    created_at = serializers.SerializerMethodField()
 
     class Meta:
         model = ApiAuditLog
@@ -111,6 +140,7 @@ class ApiAuditLogDetailSerializer(serializers.ModelSerializer):
             "duration_ms",
             "user",
             "employee_code",
+            "organization",
             "ip_address",
             "device",
             "request_payload",
@@ -118,11 +148,17 @@ class ApiAuditLogDetailSerializer(serializers.ModelSerializer):
             "debug_steps",
         )
 
+    def get_created_at(self, obj):
+        return to_client_iso(obj.created_at, self.context.get("client_tz"))
+
     def get_user(self, obj):
         return _user_brief(obj.user)
 
     def get_employee_code(self, obj):
         return _employee_code(obj.user)
+
+    def get_organization(self, obj):
+        return _organization_brief(obj.user)
 
     def get_device(self, obj):
         return _device_summary(obj.user_device)
@@ -132,4 +168,6 @@ class ApiAuditLogDetailSerializer(serializers.ModelSerializer):
             ExecutionDebugLog.objects.filter(request_id=obj.request_id)
             .order_by("step_order", "created_at")
         )
-        return ExecutionDebugLogSerializer(steps, many=True).data
+        return ExecutionDebugLogSerializer(
+            steps, many=True, context=self.context
+        ).data

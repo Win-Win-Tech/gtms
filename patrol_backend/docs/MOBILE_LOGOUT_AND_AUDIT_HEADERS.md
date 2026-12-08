@@ -65,6 +65,7 @@ Missing headers do **not** break APIs. Send them for audit device attribution an
 | `X-Device-ID` | Stable install/device id | Optional for success; needed to upsert `user_devices` / improve session match |
 | `X-App-Version` | `2.4.1` | Optional (recommended) |
 | `X-OS-Version` | `14` / `17.2` | Optional (recommended) |
+| `X-Timezone` | `Asia/Kolkata` (IANA) | Optional; used by Super-Admin audit read APIs to return times in the client zone |
 
 Web-only (do not invent for mobile): `X-Browser-Name`, `X-Browser-Version`.
 

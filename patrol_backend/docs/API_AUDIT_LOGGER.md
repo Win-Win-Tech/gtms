@@ -66,6 +66,7 @@ Clients **do not** need a new API version. Headers are optional; missing device 
 | `X-Browser-Name` | Browser name (web) |
 | `X-Browser-Version` | Browser version (web) |
 | `X-App-Version` | App / web build version |
+| `X-Timezone` | Browser/client IANA timezone (e.g. `Asia/Kolkata`). Used by Super-Admin audit read APIs to return `created_at` (and debug step times) in that zone; also accepted as query `timezone`. |
 
 CORS allows the request headers above and exposes `X-Request-ID` for browser clients.
 
@@ -121,12 +122,13 @@ The shared axios client (`src/api/client.js`) attaches the headers above on **ev
 - `X-Device-ID`: stable UUID in `localStorage` key `gtms_web_device_id`
 - `X-App-Version`: `WEB_APP_VERSION` from `src/config/config.js`
 - `X-Browser-Name` / `X-Browser-Version` / `X-OS-Version`: lightweight `navigator.userAgent` parse
+- `X-Timezone`: `Intl.DateTimeFormat().resolvedOptions().timeZone` (audit list/detail also pass `timezone` query)
 
 ### Super-Admin read APIs + UI
 
 | Endpoint | Access | Purpose |
 |---|---|---|
-| `GET /audit/logs/` | Super Admin | Paginated list (`page`, `page_size` ≤ 50). Filters: `request_id`, `user_id`, `user`/`user_email`, `employee_code`/`employee_id` (icontains on `User.employee_code`), `http_method`, `status_code` (exact or `2xx`/`4xx`/`5xx`), `endpoint` (icontains), `ip_address`, `date_from`/`date_to`, `client_type`, `device_id`. Response includes `audit_logging_enabled`. |
+| `GET /audit/logs/` | Super Admin | Paginated list (`page`, `page_size` ≤ 50). Filters: `request_id`, `user_id`, `user`/`user_email`, `employee_code`/`employee_id` (icontains on `User.employee_code`), `organization` / `organization_id` / `location_id` (location UUID, or `none`/`no_org` for users with no organization / anonymous), `include_superadmin` (`true`/`false`, **default false** — Super Admin actor logs excluded) or `superadmin_logs=include\|exclude`, `http_method`, `status_code` (exact or `2xx`/`4xx`/`5xx`), `endpoint` (icontains), `ip_address`, `date_from`/`date_to` (browser-local ISO with offset or naive+`timezone` → converted to **UTC** for DB filter), `client_type`, `device_id`, `timezone`. SA UI presets: Today / Yesterday / This week / This month / Custom (date+time). Response includes `audit_logging_enabled`, `timezone`, and per-row `organization` `{id,name}`. Timestamps (`created_at`, debug steps) are ISO with the client timezone offset. |
 | `GET /audit/logs/<request_id>/` | Super Admin | Detail: sanitized req/res payloads + ordered `execution_debug_logs` + device summary |
 
 Web UI: Super Admin menu **Audit Logs** → `/audit-logs` (list/filter + detail dialog with Request / Response / Timeline). SUPPORT and other roles cannot access these APIs or the screen.

@@ -153,3 +153,18 @@ python manage.py verify_audit_dry_run
 4. E06–E08 via UI filters (G07)  
 5. F02 or F03 once (ops resilience)  
 6. A03 disable check  
+
+---
+
+## Organization filter + browser timezone (added)
+
+| ID | Scenario | Expected | Auto / Manual |
+|---|---|---|---|
+| **E13** | Filter `organization=<location UUID>` | Only logs whose user belongs to that org | Auto |
+| **E14** | Filter `organization=none` / `no_org` | Anonymous + users with null location | Auto |
+| **E15** | List/detail with `X-Timezone` / `timezone=Asia/Kolkata` | `created_at` (+ debug steps) ISO with `+05:30`; response echoes `timezone` | Auto |
+| **E16** | Default / `include_superadmin=false` | Super Admin actor logs hidden | Auto |
+| **E17** | `include_superadmin=true` / `superadmin_logs=include` | Super Admin actor logs listed | Auto |
+| **G09** | SA UI Organization filter incl. **No organization** | Chip + filtered list | Manual |
+| **G10** | SA UI Time column matches browser local wall clock | After enabling audit + Celery, times match local TZ (not UTC) | Manual |
+| **G11** | SA UI Super Admin logs Exclude (default) / Include | Exclude hides SA traffic; Include shows it | Manual |
