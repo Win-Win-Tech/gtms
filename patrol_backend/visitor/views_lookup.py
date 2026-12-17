@@ -98,9 +98,21 @@ class VisitorLookupOptionViewSet(viewsets.ModelViewSet):
         if not _can_manage_lookup_options(self.request.user):
             raise PermissionDenied("Only administrators can manage visitor lookup options.")
 
+    def _lookup_nested_tab(self, kind):
+        return "vehicle_types" if str(kind or "").strip() == "vehicle_type" else "visitor_types"
+
     def create(self, request, *args, **kwargs):
+        from authapp.permission_catalog import require_detailed_permission
+
         self._require_manage_permission()
         data = request.data.copy() if hasattr(request.data, "copy") else dict(request.data)
+        require_detailed_permission(
+            request,
+            "Visitor",
+            tab="type_settings",
+            nested_tab=self._lookup_nested_tab(data.get("kind")),
+            action="add",
+        )
         if not (data.get("code") or "").strip():
             data["code"] = _slugify_code(data.get("label") or "")
 
@@ -120,9 +132,18 @@ class VisitorLookupOptionViewSet(viewsets.ModelViewSet):
         return Response(serializer.data, status=status.HTTP_201_CREATED, headers=headers)
 
     def update(self, request, *args, **kwargs):
+        from authapp.permission_catalog import require_detailed_permission
+
         self._require_manage_permission()
         partial = kwargs.pop("partial", False)
         instance = self.get_object()
+        require_detailed_permission(
+            request,
+            "Visitor",
+            tab="type_settings",
+            nested_tab=self._lookup_nested_tab(getattr(instance, "kind", None)),
+            action="edit",
+        )
         data = request.data.copy() if hasattr(request.data, "copy") else dict(request.data)
 
         with transaction.atomic():
@@ -137,7 +158,17 @@ class VisitorLookupOptionViewSet(viewsets.ModelViewSet):
         return Response(serializer.data)
 
     def destroy(self, request, *args, **kwargs):
+        from authapp.permission_catalog import require_detailed_permission
+
         self._require_manage_permission()
+        instance = self.get_object()
+        require_detailed_permission(
+            request,
+            "Visitor",
+            tab="type_settings",
+            nested_tab=self._lookup_nested_tab(getattr(instance, "kind", None)),
+            action="delete",
+        )
         return super().destroy(request, *args, **kwargs)
 
     def perform_create(self, serializer):

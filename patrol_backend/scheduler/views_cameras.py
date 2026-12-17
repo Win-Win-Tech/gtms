@@ -24,6 +24,15 @@ logger = logging.getLogger(__name__)
 def _assert_can_manage_site_cameras(user, site):
     if user.is_superuser:
         return
+    from authapp.permission_catalog import is_detailed_mode
+    from authapp.views import resolve_role_for_user
+
+    role_obj = resolve_role_for_user(user)
+    if is_detailed_mode(role_obj):
+        if not user.location_id or str(site.location_id) != str(user.location_id):
+            raise PermissionDenied("Site does not belong to your organisation.")
+        assert_caller_can_access_site(user, site)
+        return
     if not is_org_admin(user):
         raise PermissionDenied("Only organisation admins can manage site cameras.")
     if not user.location_id or str(site.location_id) != str(user.location_id):
@@ -66,6 +75,16 @@ class SiteCameraListReplaceView(APIView):
         return Response(SiteCameraSerializer(cameras, many=True).data)
 
     def put(self, request, site_id):
+        from authapp.permission_catalog import require_any_detailed_permission
+
+        require_any_detailed_permission(
+            request,
+            [
+                ("Organization", "sites", None, "cctv_cameras"),
+                ("Organization", "sites", None, "add_site"),
+                ("Visitor", "cctv_live", None, "anpr_geometry"),
+            ],
+        )
         site = get_site_or_error(site_id)
         _assert_can_manage_site_cameras(request.user, site)
 
@@ -184,6 +203,9 @@ class CctvMediaMtxSyncView(APIView):
     permission_classes = [IsAuthenticated]
 
     def post(self, request):
+        from authapp.permission_catalog import require_detailed_permission
+
+        require_detailed_permission(request, "Visitor", tab="cctv_live", action="sync")
         user = request.user
         if not (user.is_superuser or is_org_admin(user)):
             raise PermissionDenied("Only organisation admins can sync MediaMTX paths.")

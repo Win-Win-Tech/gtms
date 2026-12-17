@@ -306,6 +306,15 @@ class PayslipTemplateViewSet(AdminOnlyMixin, viewsets.ModelViewSet):
             org_id=org_id,
             has_logo=has_logo,
         )
+        from authapp.permission_catalog import require_any_detailed_permission
+
+        require_any_detailed_permission(
+            self.request,
+            [
+                ("Payslip", "payslip_template", None, "create"),
+                ("Payslip", "salary_setup", None, "create_default_config"),
+            ],
+        )
         instance = serializer.save(created_by=actor, modified_by=actor)
         audit_payslip_success(
             action,
@@ -331,6 +340,9 @@ class PayslipTemplateViewSet(AdminOnlyMixin, viewsets.ModelViewSet):
             org_id=org_id,
             has_logo=has_logo,
         )
+        from authapp.permission_catalog import require_detailed_permission
+
+        require_detailed_permission(self.request, "Payslip", tab="payslip_template", action="edit")
         instance = serializer.save(modified_by=actor)
         audit_payslip_success(
             action,
@@ -358,12 +370,21 @@ class PayslipFieldConfigViewSet(AdminOnlyMixin, viewsets.ModelViewSet):
         return qs
 
     def perform_create(self, serializer):
+        from authapp.permission_catalog import require_detailed_permission
+
+        require_detailed_permission(self.request, "Payslip", tab="salary_setup", action="add_template")
         serializer.save(created_by=self.request.user, modified_by=self.request.user)
 
     def perform_update(self, serializer):
+        from authapp.permission_catalog import require_detailed_permission
+
+        require_detailed_permission(self.request, "Payslip", tab="salary_setup", action="edit_template")
         serializer.save(modified_by=self.request.user)
 
     def perform_destroy(self, instance):
+        from authapp.permission_catalog import require_detailed_permission
+
+        require_detailed_permission(self.request, "Payslip", tab="salary_setup", action="delete_template")
         instance.is_deleted = True
         instance.modified_by = self.request.user
         instance.save(update_fields=["is_deleted", "modified_by", "modified_on"])
@@ -373,6 +394,9 @@ class PayslipFieldConfigViewSet(AdminOnlyMixin, viewsets.ModelViewSet):
         """
         Create a basic default config for a location if none exists.
         """
+        from authapp.permission_catalog import require_detailed_permission
+
+        require_detailed_permission(request, "Payslip", tab="salary_setup", action="create_default_config")
         location_id = request.data.get("location_id")
         if not location_id:
             return Response({"error": "location_id is required"}, status=status.HTTP_400_BAD_REQUEST)
@@ -439,6 +463,9 @@ class PayslipFieldConfigViewSet(AdminOnlyMixin, viewsets.ModelViewSet):
         2) default field-config
         3) default fields if missing
         """
+        from authapp.permission_catalog import require_detailed_permission
+
+        require_detailed_permission(request, "Payslip", tab="salary_setup", action="create_default_config")
         location_id = request.data.get("location_id")
         if not location_id:
             return Response({"error": "location_id is required"}, status=status.HTTP_400_BAD_REQUEST)
@@ -558,6 +585,9 @@ class PayslipFieldConfigViewSet(AdminOnlyMixin, viewsets.ModelViewSet):
         Hourly wages are calculated from exact worked minutes:
         hourly_rate * worked_minutes / 60.
         """
+        from authapp.permission_catalog import require_detailed_permission
+
+        require_detailed_permission(request, "Payslip", tab="salary_setup", action="create_default_config")
         location_id = request.data.get("location_id")
         if not location_id:
             return Response({"error": "location_id is required"}, status=status.HTTP_400_BAD_REQUEST)
@@ -674,7 +704,22 @@ class PayslipFieldViewSet(AdminOnlyMixin, viewsets.ModelViewSet):
             qs = qs.filter(field_config_id=field_config_id)
         return qs.order_by("display_order", "field_name")
 
+    def perform_create(self, serializer):
+        from authapp.permission_catalog import require_detailed_permission
+
+        require_detailed_permission(self.request, "Payslip", tab="salary_setup", action="add_field")
+        super().perform_create(serializer)
+
+    def perform_update(self, serializer):
+        from authapp.permission_catalog import require_detailed_permission
+
+        require_detailed_permission(self.request, "Payslip", tab="salary_setup", action="edit_field")
+        super().perform_update(serializer)
+
     def perform_destroy(self, instance):
+        from authapp.permission_catalog import require_detailed_permission
+
+        require_detailed_permission(self.request, "Payslip", tab="salary_setup", action="delete_field")
         instance.is_deleted = True
         instance.save(update_fields=["is_deleted", "modified_on"])
 
@@ -684,6 +729,9 @@ class PayslipFieldViewSet(AdminOnlyMixin, viewsets.ModelViewSet):
         Bulk create/update fields for one field config.
         Accepts: { field_config_id, fields: [{id?, field_name, field_code, field_type, value_type, value, display_order, is_visible}] }
         """
+        from authapp.permission_catalog import require_detailed_permission
+
+        require_detailed_permission(request, "Payslip", tab="salary_setup", action="save_pending_fields")
         field_config_id = request.data.get("field_config_id")
         fields = request.data.get("fields")
         if not field_config_id:
@@ -1076,6 +1124,9 @@ class PayslipRecordViewSet(AdminOnlyMixin, viewsets.ModelViewSet):
 
     @action(detail=True, methods=["post"], url_path="mark-paid")
     def mark_paid(self, request, pk=None):
+        from authapp.permission_catalog import require_detailed_permission
+
+        require_detailed_permission(request, "Payslip", tab="records", nested_tab="monthly_payslips", action="mark_paid")
         actor = request.user
         action = "mark-paid"
         try:
@@ -1114,6 +1165,9 @@ class PayslipRecordViewSet(AdminOnlyMixin, viewsets.ModelViewSet):
 
     @action(detail=True, methods=["post"], url_path="approve")
     def approve(self, request, pk=None):
+        from authapp.permission_catalog import require_detailed_permission
+
+        require_detailed_permission(request, "Payslip", tab="records", nested_tab="monthly_payslips", action="approve")
         actor = request.user
         action = "approve"
         try:
@@ -1153,6 +1207,9 @@ class PayslipRecordViewSet(AdminOnlyMixin, viewsets.ModelViewSet):
         Move APPROVED back to DRAFT.
         PAID records remain locked.
         """
+        from authapp.permission_catalog import require_detailed_permission
+
+        require_detailed_permission(request, "Payslip", tab="records", nested_tab="monthly_payslips", action="reopen")
         actor = request.user
         action = "reopen"
         try:
@@ -1188,6 +1245,15 @@ class PayslipRecordViewSet(AdminOnlyMixin, viewsets.ModelViewSet):
 
     @action(detail=True, methods=["get"], url_path="download")
     def download(self, request, pk=None):
+        from authapp.permission_catalog import require_any_detailed_permission
+
+        require_any_detailed_permission(
+            request,
+            [
+                ("Payslip", "records", "monthly_payslips", "view_pdf"),
+                ("Payslip", "records", "monthly_payslips", "download_pdf"),
+            ],
+        )
         try:
             record = PayslipRecord.objects.get(pk=pk)
         except PayslipRecord.DoesNotExist:
@@ -1208,6 +1274,9 @@ class PayslipRecordViewSet(AdminOnlyMixin, viewsets.ModelViewSet):
 
     @action(detail=True, methods=["post"], url_path="edit-attendance")
     def edit_attendance(self, request, pk=None):
+        from authapp.permission_catalog import require_detailed_permission
+
+        require_detailed_permission(request, "Payslip", tab="records", nested_tab="monthly_payslips", action="edit_attendance")
         try:
             record = PayslipRecord.objects.get(pk=pk)
         except PayslipRecord.DoesNotExist:

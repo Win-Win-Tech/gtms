@@ -173,10 +173,19 @@ class SiteAlertRecipientConfigView(APIView):
         return Response(SiteAlertRecipientConfigSerializer(configs, many=True).data)
 
     def put(self, request, site_id):
+        from authapp.permission_catalog import require_any_detailed_permission
+
         action_name = "alert-recipients-update"
         actor = request.user
         audit_livetracking_attempt(action_name, actor=actor, site_id=site_id)
         try:
+            require_any_detailed_permission(
+                request,
+                [
+                    ("Organization", "sites", None, "alert_routing"),
+                    ("Organization", "sites", None, "add_site"),
+                ],
+            )
             site = get_site_or_error(site_id)
             _assert_can_manage_site_alert_config(request.user, site)
 

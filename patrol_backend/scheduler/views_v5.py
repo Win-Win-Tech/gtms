@@ -11,6 +11,7 @@ from rest_framework.decorators import action
 from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.response import Response
 
+from authapp.permission_catalog import require_detailed_permission
 from authapp.site_access import (
     allowed_site_ids,
     assert_caller_can_access_site,
@@ -129,17 +130,30 @@ class AssignmentViewSetV5(AssignmentViewSet):
 
     def create(self, request, *args, **kwargs):
         try:
+            from authapp.permission_catalog import require_detailed_permission
+
+            require_detailed_permission(request, "Users", tab="assign_shift", action="save_assignment")
             return super().create(request, *args, **kwargs)
+        except PermissionDenied as e:
+            return Response({"error": str(e)}, status=status.HTTP_403_FORBIDDEN)
         except ValidationError as e:
             return Response(e.detail, status=status.HTTP_400_BAD_REQUEST)
 
     def update(self, request, *args, **kwargs):
         try:
+            from authapp.permission_catalog import require_detailed_permission
+
+            require_detailed_permission(request, "Users", tab="assign_shift", action="edit_assignment")
             return super().update(request, *args, **kwargs)
+        except PermissionDenied as e:
+            return Response({"error": str(e)}, status=status.HTTP_403_FORBIDDEN)
         except ValidationError as e:
             return Response(e.detail, status=status.HTTP_400_BAD_REQUEST)
 
     def destroy(self, request, *args, **kwargs):
+        from authapp.permission_catalog import require_detailed_permission
+
+        require_detailed_permission(request, "Users", tab="assign_shift", action="delete_assignment")
         instance = self.get_object()
         clear_daily_sites(instance)
         return super().destroy(request, *args, **kwargs)
@@ -176,6 +190,14 @@ class AssignmentViewSetV5(AssignmentViewSet):
 
     @action(detail=False, methods=["post"], url_path="bulk-create")
     def bulk_create(self, request):
+        from authapp.permission_catalog import require_detailed_permission
+
+        require_detailed_permission(
+            request,
+            "Organization",
+            tab="bulk_assign",
+            action="assign_selected_users",
+        )
         assignments_data = request.data
         if not isinstance(assignments_data, list):
             return Response({"error": "Expected a list of assignments"}, status=status.HTTP_400_BAD_REQUEST)
@@ -249,6 +271,7 @@ class AssignmentViewSetV5(AssignmentViewSet):
     )
     def monthly_location_summary_excel_v5(self, request, location_id=None, year=None, month=None):
         try:
+            require_detailed_permission(request, "Dashboard", tab="monthly_location", action="export")
             scope = _monthly_summary_site_scope_kwargs(request, location_id, year, month)
             user_id = (
                 request.query_params.get("user_id")

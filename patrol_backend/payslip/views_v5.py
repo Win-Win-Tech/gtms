@@ -60,13 +60,31 @@ class EmployeePayrollProfileViewSetV5(PayslipV5ScopeMixin, EmployeePayrollProfil
     def get_queryset(self):
         return self._filter_by_scope(super().get_queryset())
 
+    def create(self, request, *args, **kwargs):
+        from authapp.permission_catalog import require_detailed_permission
+
+        require_detailed_permission(request, "Payslip", tab="payroll_profiles", action="create")
+        return super().create(request, *args, **kwargs)
+
+    def update(self, request, *args, **kwargs):
+        from authapp.permission_catalog import require_detailed_permission
+
+        require_detailed_permission(request, "Payslip", tab="payroll_profiles", action="edit")
+        return super().update(request, *args, **kwargs)
+
     def perform_create(self, serializer):
+        from authapp.permission_catalog import require_detailed_permission
+
+        require_detailed_permission(self.request, "Payslip", tab="payroll_profiles", action="create")
         user = serializer.validated_data.get("user")
         if user:
             assert_employee_in_payslip_scope(self.request, user)
         super().perform_create(serializer)
 
     def perform_update(self, serializer):
+        from authapp.permission_catalog import require_detailed_permission
+
+        require_detailed_permission(self.request, "Payslip", tab="payroll_profiles", action="edit")
         user = serializer.validated_data.get("user")
         if user:
             assert_employee_in_payslip_scope(self.request, user)
@@ -96,6 +114,9 @@ class PayslipRecordViewSetV5(PayslipV5ScopeMixin, PayslipRecordViewSet):
     @action(detail=False, methods=["post"], url_path="generate")
     def generate(self, request):
         try:
+            from authapp.permission_catalog import require_detailed_permission
+
+            require_detailed_permission(request, "Payslip", tab="employees", action="generate_payslip")
             user_id = request.data.get("user_id")
             if user_id:
                 employee = User.objects.get(id=user_id, is_deleted=False)
@@ -109,6 +130,9 @@ class PayslipRecordViewSetV5(PayslipV5ScopeMixin, PayslipRecordViewSet):
     @action(detail=False, methods=["post"], url_path="generate-bulk")
     def generate_bulk(self, request):
         try:
+            from authapp.permission_catalog import require_detailed_permission
+
+            require_detailed_permission(request, "Payslip", tab="employees", action="bulk_generate")
             scoped = get_scoped_user_ids(request)
             scoped_ids = set(scoped) if scoped is not None else None
         except (ValidationError, PermissionDenied) as exc:
@@ -209,6 +233,25 @@ class HourlyWageSummaryReportViewV5(HourlyWageSummaryReportView):
 
     def get(self, request, export_format):
         try:
+            from authapp.permission_catalog import (
+                require_any_detailed_permission,
+                require_detailed_permission,
+            )
+
+            require_any_detailed_permission(
+                request,
+                [
+                    ("Payslip", "quick_pay_report", None, "bulk_export"),
+                    ("Payslip", "quick_pay_report", None, "row_export"),
+                ],
+            )
+            if request.query_params.get("advance_recovery_map"):
+                require_detailed_permission(
+                    request,
+                    "Payslip",
+                    tab="quick_pay_report",
+                    action="confirm_advance_recovery",
+                )
             return super().get(request, export_format)
         except (ValidationError, PermissionDenied) as exc:
             return _v5_error(exc)

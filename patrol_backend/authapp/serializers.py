@@ -3,6 +3,7 @@ import uuid
 
 from rest_framework import serializers
 from .models import User, Role
+from .permission_catalog import is_super_admin_user, normalize_and_validate_page_access
 from scheduler.serializers import LocationSerializer as SchedulerLocationSerializer
 
 logger = logging.getLogger(__name__)
@@ -23,13 +24,66 @@ def _is_support_role(role_name):
 
 
 class RoleSerializer(serializers.ModelSerializer):
+    page_access = serializers.JSONField(required=False, default=dict)
+
     class Meta:
         model = Role
         fields = [
             'id', 'name', 'location', 'is_default', 'is_allow_webapp',
-            'is_allow_edit', 'is_allow_create', 'pages',
+            'is_allow_edit', 'is_allow_create', 'pages', 'page_access',
         ]
         read_only_fields = ['id', 'location', 'is_default']
+
+    def validate(self, attrs):
+        attrs = super().validate(attrs)
+        instance = getattr(self, 'instance', None)
+        is_allow_webapp = attrs.get(
+            'is_allow_webapp',
+            getattr(instance, 'is_allow_webapp', False) if instance else False,
+        )
+        is_allow_edit = attrs.get(
+            'is_allow_edit',
+            getattr(instance, 'is_allow_edit', False) if instance else False,
+        )
+        is_allow_create = attrs.get(
+            'is_allow_create',
+            getattr(instance, 'is_allow_create', False) if instance else False,
+        )
+
+        has_page_access_in_payload = 'page_access' in attrs
+        raw_page_access = (
+            attrs.get('page_access')
+            if has_page_access_in_payload
+            else (getattr(instance, 'page_access', {}) if instance else {})
+        )
+
+        # Preserve legacy mode ({}) when empty or omitted on a legacy role.
+        if not raw_page_access:
+            if has_page_access_in_payload:
+                attrs['page_access'] = {}
+            return attrs
+
+        request = self.context.get('request')
+        caller = getattr(request, 'user', None) if request else None
+        caller_is_super = is_super_admin_user(caller)
+        caller_role_obj = None
+        if caller and not caller_is_super:
+            from .views import resolve_role_for_user
+
+            caller_role_obj = resolve_role_for_user(caller)
+
+        normalized, synced_pages = normalize_and_validate_page_access(
+            raw_page_access,
+            is_allow_webapp=bool(is_allow_webapp),
+            is_allow_edit=bool(is_allow_edit),
+            is_allow_create=bool(is_allow_create),
+            caller_role_obj=caller_role_obj,
+            caller_is_superadmin=caller_is_super,
+        )
+        attrs['page_access'] = normalized
+        if synced_pages is not None:
+            attrs['pages'] = synced_pages
+        return attrs
 
 class UserSerializer(serializers.ModelSerializer):
     password = serializers.CharField(write_only=True, required=False, allow_blank=True)

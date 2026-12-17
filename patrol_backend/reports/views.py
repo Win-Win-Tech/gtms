@@ -5,6 +5,7 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from authapp.permission_catalog import require_detailed_permission
 from reports.audit_helpers import (
     audit_report_attempt,
     audit_report_failed,
@@ -69,11 +70,16 @@ class ReportEmailConfigView(APIView):
         return Response(LocationReportEmailConfigSerializer(config).data)
 
     def patch(self, request):
+        require_detailed_permission(request, "Report Email", action="save_changes")
         location_id = request.query_params.get("location_id") or request.data.get("location")
         location, err = _resolve_location_for_user(request, location_id)
         if err:
             return Response({"error": err}, status=status.HTTP_400_BAD_REQUEST)
         config = _get_or_create_config(location)
+        if "is_enabled" in request.data and bool(request.data.get("is_enabled")) != bool(config.is_enabled):
+            require_detailed_permission(request, "Report Email", action="auto_email_switch")
+        if "items" in request.data:
+            require_detailed_permission(request, "Report Email", action="per_report_schedule")
         serializer = LocationReportEmailConfigSerializer(
             config, data=request.data, partial=True
         )
@@ -110,6 +116,7 @@ class ReportEmailTestSendView(APIView):
     permission_classes = [IsAuthenticated]
 
     def post(self, request):
+        require_detailed_permission(request, "Report Email", action="test_send")
         location_id = request.query_params.get("location_id") or request.data.get("location_id")
         location, err = _resolve_location_for_user(request, location_id)
         actor = request.user

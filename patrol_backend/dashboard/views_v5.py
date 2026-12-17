@@ -14,6 +14,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from audit.context import audit_print
+from authapp.permission_catalog import require_any_detailed_permission, require_detailed_permission
 
 logger = logging.getLogger(__name__)
 
@@ -313,6 +314,13 @@ class AttendanceCheckinV4ExportViewV5(AttendanceCheckinV4ExportView):
 
     def get(self, request):
         try:
+            require_detailed_permission(
+                request,
+                "Dashboard",
+                tab="attendance_report",
+                nested_tab="attendance_report",
+                action="export",
+            )
             scope = site_scope_internal_kwargs(request)
         except (ValidationError, PermissionDenied) as exc:
             return _v5_error(exc)
@@ -362,6 +370,13 @@ class AttendanceCheckinV4PdfExportViewV5(AttendanceCheckinV4PdfExportView):
 
     def get(self, request):
         try:
+            require_detailed_permission(
+                request,
+                "Dashboard",
+                tab="attendance_report",
+                nested_tab="attendance_report",
+                action="export",
+            )
             scope = site_scope_internal_kwargs(request)
         except (ValidationError, PermissionDenied) as exc:
             return _v5_error(exc)
@@ -476,6 +491,7 @@ class DashboardCheckInReportExcelViewV5(DashboardCheckInReportExcelViewV2):
 
     def get(self, request):
         try:
+            require_detailed_permission(request, "Dashboard", tab="checkin_report", action="export")
             scope = site_scope_internal_kwargs(request)
             assignment_site_q = assignment_attendance_site_q(request)
         except (ValidationError, PermissionDenied) as exc:
@@ -608,6 +624,7 @@ class DashboardCheckInReportPdfViewV5(DashboardCheckInReportPdfViewV2):
 
     def get(self, request):
         try:
+            require_detailed_permission(request, "Dashboard", tab="checkin_report", action="export")
             scope = site_scope_internal_kwargs(request)
             assignment_site_q = assignment_attendance_site_q(request)
         except (ValidationError, PermissionDenied) as exc:
@@ -708,6 +725,13 @@ class MonthlyAttendanceExcelViewSetV5(MonthlyAttendanceExcelViewSetV2):
     @action(detail=False, methods=["get"])
     def export_excel(self, request):
         try:
+            require_detailed_permission(
+                request,
+                "Dashboard",
+                tab="monthly_attendance",
+                nested_tab="attendance_summary",
+                action="export",
+            )
             scope = site_scope_internal_kwargs(request)
         except (ValidationError, PermissionDenied) as exc:
             return _v5_error(exc)
@@ -1450,6 +1474,13 @@ class AttendanceCheckinViewSetV5(viewsets.GenericViewSet):
     @action(detail=False, methods=["post"], url_path="bulk-entry_v5")
     def bulk_entry_v5(self, request):
         try:
+            require_detailed_permission(
+                request,
+                "Dashboard",
+                tab="attendance_report",
+                nested_tab="bulk_attendance_entry",
+                action="assign_shift",
+            )
             assert_site_in_scope(request, request.data.get("site_id"))
             # Phase 4: enforce site+shift+role caps (legacy bulk-entry unchanged).
             request._gtms_enforce_headcount = True
@@ -1460,6 +1491,13 @@ class AttendanceCheckinViewSetV5(viewsets.GenericViewSet):
     @action(detail=False, methods=["post"], url_path="bulk-weekoff_v5")
     def bulk_weekoff_v5(self, request):
         try:
+            require_detailed_permission(
+                request,
+                "Dashboard",
+                tab="attendance_report",
+                nested_tab="bulk_attendance_entry",
+                action="mark_weekoff",
+            )
             assert_site_in_scope(request, request.data.get("site_id"))
             return self._live().bulk_weekoff(request)
         except (ValidationError, PermissionDenied) as exc:
@@ -1468,6 +1506,24 @@ class AttendanceCheckinViewSetV5(viewsets.GenericViewSet):
     @action(detail=False, methods=["post"], url_path="monthly-cell-action_v5")
     def monthly_cell_action_v5(self, request):
         try:
+            cell_action = (request.data.get("action") or "").strip().lower()
+            if cell_action in ("mark_present", "mark_weekoff", "mark_empty"):
+                require_detailed_permission(
+                    request,
+                    "Dashboard",
+                    tab="monthly_attendance",
+                    nested_tab="attendance_summary",
+                    action=cell_action,
+                )
+            else:
+                require_any_detailed_permission(
+                    request,
+                    [
+                        ("Dashboard", "monthly_attendance", "attendance_summary", "mark_present"),
+                        ("Dashboard", "monthly_attendance", "attendance_summary", "mark_weekoff"),
+                        ("Dashboard", "monthly_attendance", "attendance_summary", "mark_empty"),
+                    ],
+                )
             assert_site_in_scope(request, request.data.get("site_id"))
             # Phase 4: enforce site+shift+role caps on mark_present (legacy monthly unchanged).
             request._gtms_enforce_headcount = True
@@ -1479,6 +1535,13 @@ class AttendanceCheckinViewSetV5(viewsets.GenericViewSet):
     @parser_classes([MultiPartParser, FormParser])
     def force_checkout_v5(self, request):
         try:
+            require_detailed_permission(
+                request,
+                "Dashboard",
+                tab="attendance_report",
+                nested_tab="attendance_report",
+                action="mark_checkout",
+            )
             attendance_id = request.data.get("attendance_id")
             if attendance_id:
                 from dashboard.models import AttendanceCheckin
@@ -1493,6 +1556,13 @@ class AttendanceCheckinViewSetV5(viewsets.GenericViewSet):
     @action(detail=False, methods=["post"], url_path="edit-boundary_v5")
     def edit_boundary_v5(self, request):
         try:
+            require_detailed_permission(
+                request,
+                "Dashboard",
+                tab="attendance_report",
+                nested_tab="attendance_report",
+                action="edit_boundary",
+            )
             attendance_id = request.data.get("attendance_id")
             if attendance_id:
                 from dashboard.models import AttendanceCheckin
@@ -1506,6 +1576,13 @@ class AttendanceCheckinViewSetV5(viewsets.GenericViewSet):
     @action(detail=False, methods=["post"], url_path="add-punch_v5")
     def add_punch_v5(self, request):
         try:
+            require_any_detailed_permission(
+                request,
+                [
+                    ("Dashboard", "attendance_report", "attendance_report", "add_punch"),
+                    ("Dashboard", "public_holiday_worked", None, "add_punch"),
+                ],
+            )
             assert_site_in_scope(request, request.data.get("site_id"))
             attendance_id = request.data.get("attendance_id")
             if attendance_id:
@@ -1520,6 +1597,13 @@ class AttendanceCheckinViewSetV5(viewsets.GenericViewSet):
     @action(detail=False, methods=["post"], url_path="edit-punch_v5")
     def edit_punch_v5(self, request):
         try:
+            require_any_detailed_permission(
+                request,
+                [
+                    ("Dashboard", "attendance_report", "attendance_report", "edit_punch"),
+                    ("Dashboard", "public_holiday_worked", None, "edit_punch"),
+                ],
+            )
             from dashboard.models import AttendanceCheckin, CheckInLog
 
             log_id = request.data.get("log_id")
@@ -1542,6 +1626,13 @@ class AttendanceCheckinViewSetV5(viewsets.GenericViewSet):
     @action(detail=False, methods=["post"], url_path="delete-punch_v5")
     def delete_punch_v5(self, request):
         try:
+            require_any_detailed_permission(
+                request,
+                [
+                    ("Dashboard", "attendance_report", "attendance_report", "delete_punch"),
+                    ("Dashboard", "public_holiday_worked", None, "delete_punch"),
+                ],
+            )
             from dashboard.models import CheckInLog
 
             log_id = request.data.get("log_id")

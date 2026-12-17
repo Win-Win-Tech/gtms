@@ -13,6 +13,7 @@ from .serializers import (
     LocationSiteSerializer,
     VendorSerializer,
 )
+from authapp.permission_catalog import require_any_detailed_permission, require_detailed_permission
 from .audit_helpers import (
     audit_scheduler_attempt,
     audit_scheduler_failed,
@@ -277,6 +278,7 @@ class LocationViewSet(viewsets.ModelViewSet):
         actor = _request_actor(request)
         audit_scheduler_attempt("org", "create", actor=actor)
         try:
+            require_detailed_permission(request, "Organization", tab="organization_list", action="create")
             response = super().create(request, *args, **kwargs)
         except Exception:
             audit_scheduler_failed("org", "create", actor=actor)
@@ -294,6 +296,17 @@ class LocationViewSet(viewsets.ModelViewSet):
         org_id = kwargs.get("pk")
         audit_scheduler_attempt("org", "update", actor=actor, org_id=org_id)
         try:
+            require_detailed_permission(request, "Organization", tab="organization_list", action="edit")
+            instance = self.get_object()
+            data = request.data if hasattr(request, "data") else {}
+            scan_keys = ("is_qr_scan_enable", "is_face_attendance_enabled", "is_ai_extraction_enabled")
+            for sk in scan_keys:
+                if sk in data:
+                    raw_val = data.get(sk)
+                    incoming = raw_val if isinstance(raw_val, bool) else str(raw_val).strip().lower() in ("true", "1", "yes")
+                    if incoming != bool(getattr(instance, sk, False)):
+                        require_detailed_permission(request, "Organization", tab="organization_list", action="scan_flags")
+                        break
             response = super().update(request, *args, **kwargs)
         except Exception:
             audit_scheduler_failed("org", "update", actor=actor, org_id=org_id)
@@ -320,7 +333,10 @@ class LocationViewSet(viewsets.ModelViewSet):
                     defaults={
                         'is_default': g_role.is_default,
                         'is_allow_webapp': g_role.is_allow_webapp,
-                        'pages': g_role.pages
+                        'is_allow_edit': g_role.is_allow_edit,
+                        'is_allow_create': g_role.is_allow_create,
+                        'pages': g_role.pages,
+                        'page_access': g_role.page_access or {},
                     }
                 )
             logger.info(f"Successfully duplicated default roles for new organization: {instance.name}")
@@ -356,7 +372,11 @@ class LocationViewSet(viewsets.ModelViewSet):
         except Exception as e:
             logger.error(f"Error filtering locations: {e}", exc_info=True)
             return Location.objects.none()
-            
+
+    def perform_destroy(self, instance):
+        require_detailed_permission(self.request, "Organization", tab="organization_list", action="delete")
+        super().perform_destroy(instance)
+
     @action(detail=True, methods=['get', 'post'], url_path='sites')
     def sites(self, request, pk=None):
         location = self.get_object()
@@ -378,6 +398,7 @@ class LocationViewSet(viewsets.ModelViewSet):
         actor = _request_actor(request)
         audit_scheduler_attempt("site", "create", actor=actor, org_id=location.id)
         try:
+            require_detailed_permission(request, "Organization", tab="sites", action="add_site")
             serializer = LocationSiteSerializer(data=request.data, context={"request": request})
             serializer.is_valid(raise_exception=True)
             site = serializer.save(location=location)
@@ -405,6 +426,7 @@ class LocationViewSet(viewsets.ModelViewSet):
             return Response({'error': 'Site not found'}, status=http_status.HTTP_404_NOT_FOUND)
 
         if request.method == 'DELETE':
+            require_detailed_permission(request, "Organization", tab="sites", action="deactivate_site")
             site.is_active = False
             site.save(update_fields=['is_active'])
             return Response(status=http_status.HTTP_204_NO_CONTENT)
@@ -413,6 +435,14 @@ class LocationViewSet(viewsets.ModelViewSet):
             "site", "update", actor=actor, org_id=location.id, site_id=site.id
         )
         try:
+            require_any_detailed_permission(
+                request,
+                [
+                    ("Organization", "sites", None, "edit_site"),
+                    ("Organization", "sites", None, "site_details_save"),
+                    ("Organization", "sites", None, "boundary_map_edit"),
+                ],
+            )
             serializer = LocationSiteSerializer(
                 site, data=request.data, partial=True, context={"request": request}
             )
@@ -438,6 +468,7 @@ class ShiftViewSet(viewsets.ModelViewSet):
         org_id = request.data.get("location") if hasattr(request, "data") else None
         audit_scheduler_attempt("shift", "create", actor=actor, org_id=org_id)
         try:
+            require_detailed_permission(request, "Organization", tab="shifts", action="create")
             response = super().create(request, *args, **kwargs)
         except Exception:
             audit_scheduler_failed("shift", "create", actor=actor, org_id=org_id)
@@ -461,6 +492,7 @@ class ShiftViewSet(viewsets.ModelViewSet):
             "shift", "update", actor=actor, org_id=org_id, shift_id=shift_id
         )
         try:
+            require_detailed_permission(request, "Organization", tab="shifts", action="edit")
             response = super().update(request, *args, **kwargs)
         except Exception:
             audit_scheduler_failed(
@@ -495,6 +527,10 @@ class ShiftViewSet(viewsets.ModelViewSet):
             logger.error(f"Error fetching shifts by location: {e}", exc_info=True)
             return Response({'error': 'Failed to retrieve shifts.'}, status=http_status.HTTP_500_INTERNAL_SERVER_ERROR)
 
+    def perform_destroy(self, instance):
+        require_detailed_permission(self.request, "Organization", tab="shifts", action="delete")
+        super().perform_destroy(instance)
+
 
 class VendorViewSet(viewsets.ModelViewSet):
     queryset = Vendor.objects.filter(is_deleted=False)
@@ -519,14 +555,17 @@ class VendorViewSet(viewsets.ModelViewSet):
         return qs.order_by("name")
 
     def perform_create(self, serializer):
+        require_detailed_permission(self.request, "Organization", tab="vendors", action="create")
         user = self.request.user if getattr(self.request, "user", None) and self.request.user.is_authenticated else None
         serializer.save(created_by=user, modified_by=user)
 
     def perform_update(self, serializer):
+        require_detailed_permission(self.request, "Organization", tab="vendors", action="edit")
         user = self.request.user if getattr(self.request, "user", None) and self.request.user.is_authenticated else None
         serializer.save(modified_by=user)
 
     def perform_destroy(self, instance):
+        require_detailed_permission(self.request, "Organization", tab="vendors", action="delete")
         user = self.request.user if getattr(self.request, "user", None) and self.request.user.is_authenticated else None
         instance.delete(user=user)
 
@@ -1192,6 +1231,18 @@ class CheckpointViewSet(viewsets.ModelViewSet):
     queryset = Checkpoint.objects.all()
     serializer_class = CheckpointSerializer
 
+    def perform_create(self, serializer):
+        require_detailed_permission(self.request, "Organization", tab="checkpoints", action="create")
+        super().perform_create(serializer)
+
+    def perform_update(self, serializer):
+        require_detailed_permission(self.request, "Organization", tab="checkpoints", action="edit")
+        super().perform_update(serializer)
+
+    def perform_destroy(self, instance):
+        require_detailed_permission(self.request, "Organization", tab="checkpoints", action="delete")
+        super().perform_destroy(instance)
+
     @action(detail=False, methods=['get'], url_path='by-location/(?P<location_id>[^/.]+)')
     def by_location(self, request, location_id=None):
         try:
@@ -1307,6 +1358,7 @@ class SiteSettingViewSet(viewsets.ModelViewSet):
 
 
     def perform_create(self, serializer):
+        require_detailed_permission(self.request, "Settings", action="add_key")
         user = self.request.user
         if not user.is_superuser:
             raise ValidationError("Only Super Admin can create new setting keys.")
@@ -1349,6 +1401,7 @@ class SiteSettingViewSet(viewsets.ModelViewSet):
                 SiteSetting.objects.bulk_create(to_create, ignore_conflicts=True)
 
     def perform_update(self, serializer):
+        require_detailed_permission(self.request, "Settings", action="edit_value")
         instance = self.get_object()
         user = self.request.user
         
@@ -1364,6 +1417,7 @@ class SiteSettingViewSet(viewsets.ModelViewSet):
         serializer.save(modified_by=user)
 
     def destroy(self, request, *args, **kwargs):
+        require_detailed_permission(request, "Settings", action="delete_global_key")
         user = self.request.user
         instance = self.get_object()
         
@@ -1381,6 +1435,7 @@ class SiteSettingViewSet(viewsets.ModelViewSet):
 
     @action(detail=False, methods=['post'], url_path='bulk-create')
     def bulk_create(self, request):
+        require_detailed_permission(request, "Settings", action="add_key")
         user = self.request.user
         if user.location:
             return Response({'error': 'Only Super Admin can bulk create setting keys.'}, status=http_status.HTTP_403_FORBIDDEN)
@@ -1399,6 +1454,7 @@ class SiteSettingViewSet(viewsets.ModelViewSet):
 
     @action(detail=False, methods=['patch'], url_path='bulk-update')
     def bulk_update(self, request):
+        require_detailed_permission(request, "Settings", action="edit_value")
         user = self.request.user
         data = request.data
         if not isinstance(data, list):
@@ -1511,6 +1567,11 @@ class SiteSettingViewSet(viewsets.ModelViewSet):
                 )
             )
 
+        if request.method != "GET":
+            require_detailed_permission(
+                request, "Settings", action="save_labour_law_limits"
+            )
+
         if "labour_law_limit_enabled" not in request.data:
             return Response(
                 {"error": "labour_law_limit_enabled is required"},
@@ -1565,6 +1626,24 @@ class SiteSettingViewSet(viewsets.ModelViewSet):
                 {"error": "Expected items: [{key, value, unit}]"},
                 status=http_status.HTTP_400_BAD_REQUEST,
             )
+
+        boundary_keys = {
+            "boundary_exit_buffer_m",
+            "boundary_outside_buffer_min",
+            "boundary_still_outside_reminder_min",
+            "location_missing_timeout_min",
+        }
+        submitted_keys = {
+            item.get("key")
+            for item in items
+            if isinstance(item, dict) and item.get("key")
+        }
+        if submitted_keys & boundary_keys:
+            require_detailed_permission(
+                request, "Settings", action="save_boundary_settings"
+            )
+        if submitted_keys - boundary_keys or not submitted_keys:
+            require_detailed_permission(request, "Settings", action="edit_value")
 
         updated = []
         try:
@@ -1700,6 +1779,7 @@ class CheckpointTemplateViewSet(viewsets.ModelViewSet):
         return Response(result, status=status.HTTP_200_OK)
 
     def perform_create(self, serializer):
+        require_detailed_permission(self.request, "Organization", tab="checkpoint_templates", action="create")
         serializer.save(created_by=self.request.user)
     
     def _enrich_template(self, template):
@@ -1744,9 +1824,11 @@ class CheckpointTemplateViewSet(viewsets.ModelViewSet):
         }
 
     def perform_update(self, serializer):
+        require_detailed_permission(self.request, "Organization", tab="checkpoint_templates", action="edit")
         serializer.save(modified_by=self.request.user)
 
     def perform_destroy(self, instance):
+        require_detailed_permission(self.request, "Organization", tab="checkpoint_templates", action="delete")
         instance.delete(user=self.request.user)
 
 
@@ -1790,12 +1872,15 @@ class ChecklistItemViewSet(viewsets.ModelViewSet):
         return qs
 
     def perform_create(self, serializer):
+        require_detailed_permission(self.request, "Organization", tab="checklists", action="create")
         serializer.save(created_by=self.request.user)
 
     def perform_update(self, serializer):
+        require_detailed_permission(self.request, "Organization", tab="checklists", action="edit")
         serializer.save(modified_by=self.request.user)
 
     def perform_destroy(self, instance):
+        require_detailed_permission(self.request, "Organization", tab="checklists", action="delete")
         instance.delete(user=self.request.user)
 
 
@@ -1837,12 +1922,15 @@ class ChecklistTemplateViewSet(viewsets.ModelViewSet):
         return qs
 
     def perform_create(self, serializer):
+        require_detailed_permission(self.request, "Organization", tab="checklist_templates", action="create")
         serializer.save(created_by=self.request.user)
 
     def perform_update(self, serializer):
+        require_detailed_permission(self.request, "Organization", tab="checklist_templates", action="edit")
         serializer.save(modified_by=self.request.user)
 
     def perform_destroy(self, instance):
+        require_detailed_permission(self.request, "Organization", tab="checklist_templates", action="delete")
         instance.delete(user=self.request.user)
 
 # from rest_framework.views import APIView

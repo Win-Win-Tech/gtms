@@ -7,6 +7,7 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from authapp.permission_catalog import require_detailed_permission
 from authapp.site_access import assert_caller_can_access_site, get_site_or_error
 from scheduler.models import Shift
 
@@ -253,6 +254,7 @@ class RollCallExcelExportViewV5(APIView):
 
     def get(self, request):
         try:
+            require_detailed_permission(request, "Dashboard", tab="roll_call", action="export")
             qs, err, err_status = _list_rollcall_sessions(request)
             if err:
                 return Response({"error": err}, status=err_status)
@@ -278,6 +280,7 @@ class RollCallPdfExportViewV5(APIView):
 
     def get(self, request):
         try:
+            require_detailed_permission(request, "Dashboard", tab="roll_call", action="export")
             qs, err, err_status = _list_rollcall_sessions(request)
             if err:
                 return Response({"error": err}, status=err_status)

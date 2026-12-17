@@ -22,6 +22,11 @@ class Role(models.Model):
         help_text="If true, users with this role see create/add actions in the web panel",
     )
     pages = models.JSONField(default=list, blank=True, help_text="List of menu strings (e.g., ['Dashboard', 'Users'])")
+    page_access = models.JSONField(
+        default=dict,
+        blank=True,
+        help_text="Optional page, tab, and action permission map. Empty {} means legacy mode.",
+    )
 
     class Meta:
         unique_together = ('name', 'location')
@@ -240,7 +245,8 @@ def propagate_new_global_role(sender, instance, created, **kwargs):
                     'is_allow_webapp': instance.is_allow_webapp,
                     'is_allow_edit': instance.is_allow_edit,
                     'is_allow_create': instance.is_allow_create,
-                    'pages': instance.pages
+                    'pages': instance.pages,
+                    'page_access': instance.page_access or {},
                 }
             )
 

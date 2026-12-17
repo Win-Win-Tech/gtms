@@ -1,5 +1,6 @@
 from rest_framework import viewsets, status
 from rest_framework.decorators import action
+from rest_framework.exceptions import PermissionDenied
 from rest_framework.response import Response
 from django.utils import timezone
 from django.utils.timezone import now
@@ -118,6 +119,10 @@ class LiveTrackingViewSet(viewsets.ViewSet):
             if not user_can_view_live_map(user):
                 audit_livetracking_failed(action_name, actor=user, reason="forbidden")
                 return Response({'error': 'Access denied'}, status=status.HTTP_403_FORBIDDEN)
+
+            from authapp.permission_catalog import require_detailed_permission
+
+            require_detailed_permission(request, "Live Tracking", action="view_history")
 
             subject_user_id = request.query_params.get('user_id')
             timeframe_str = request.query_params.get('timeframe', '24h')
@@ -284,6 +289,14 @@ class LiveTrackingViewSet(viewsets.ViewSet):
                 'results': results,
             }, status=status.HTTP_200_OK)
 
+        except PermissionDenied as exc:
+            audit_livetracking_failed(
+                action_name,
+                actor=actor,
+                subject_user_id=subject_user_id,
+                reason="forbidden",
+            )
+            return Response({'error': str(exc)}, status=status.HTTP_403_FORBIDDEN)
         except Exception as e:
             logger.error(f"[HISTORY] Error: {str(e)}", exc_info=True)
             audit_livetracking_failed(
@@ -359,6 +372,9 @@ class LiveTrackingViewSet(viewsets.ViewSet):
                 audit_livetracking_failed(action_name, actor=actor, reason="unauthorized")
                 return Response({'error': 'Authentication required'}, status=status.HTTP_401_UNAUTHORIZED)
 
+            from authapp.permission_catalog import require_detailed_permission
+            require_detailed_permission(request, "Dashboard", tab="auto_checkout", action="export")
+
             from django.http import HttpResponse
             from .auto_checkout_report import (
                 filter_auto_checkout_queryset,
@@ -385,6 +401,9 @@ class LiveTrackingViewSet(viewsets.ViewSet):
             )
             return response
 
+        except PermissionDenied as exc:
+            audit_livetracking_failed(action_name, actor=actor, reason="forbidden")
+            return Response({'error': str(exc)}, status=status.HTTP_403_FORBIDDEN)
         except Exception as e:
             logger.error(f"[EXPORT_AUTO_CHECKOUT_EXCEL] Error: {str(e)}", exc_info=True)
             audit_livetracking_failed(action_name, actor=actor, reason="error")
@@ -400,6 +419,9 @@ class LiveTrackingViewSet(viewsets.ViewSet):
             if user.is_anonymous:
                 audit_livetracking_failed(action_name, actor=actor, reason="unauthorized")
                 return Response({'error': 'Authentication required'}, status=status.HTTP_401_UNAUTHORIZED)
+
+            from authapp.permission_catalog import require_detailed_permission
+            require_detailed_permission(request, "Dashboard", tab="auto_checkout", action="export")
 
             from django.http import HttpResponse
             from .auto_checkout_report import (
@@ -424,6 +446,9 @@ class LiveTrackingViewSet(viewsets.ViewSet):
             )
             return response
 
+        except PermissionDenied as exc:
+            audit_livetracking_failed(action_name, actor=actor, reason="forbidden")
+            return Response({'error': str(exc)}, status=status.HTTP_403_FORBIDDEN)
         except Exception as e:
             logger.error(f"[EXPORT_AUTO_CHECKOUT_PDF] Error: {str(e)}", exc_info=True)
             audit_livetracking_failed(action_name, actor=actor, reason="error")

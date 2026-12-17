@@ -5,6 +5,7 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from authapp.permission_catalog import require_detailed_permission
 from authapp.site_access import assert_caller_can_access_site, get_site_or_error
 from .audit_helpers import audit_incident_success, ids_from_incident
 from .exports import generate_incident_excel, generate_incident_pdf, get_incident_export_queryset
@@ -99,6 +100,7 @@ class IncidentExportExcelViewV5(APIView):
 
     def get(self, request):
         try:
+            require_detailed_permission(request, "Incident", tab="incidents", action="export")
             queryset, error_response = get_incident_export_queryset(request)
             if error_response:
                 return error_response
@@ -113,6 +115,7 @@ class IncidentExportPdfViewV5(APIView):
 
     def get(self, request):
         try:
+            require_detailed_permission(request, "Incident", tab="incidents", action="export")
             queryset, error_response = get_incident_export_queryset(request)
             if error_response:
                 return error_response
@@ -135,6 +138,7 @@ class MyTicketsExportExcelViewV5(APIView):
 
     def get(self, request):
         try:
+            require_detailed_permission(request, "Incident", tab="my_tickets", action="export")
             queryset, error_response = get_incident_export_queryset(
                 request, assigned_to_user=request.user
             )
@@ -150,6 +154,7 @@ class MyTicketsExportExcelViewV5(APIView):
 
 class IncidentAssignViewV5(IncidentAssignView):
     def post(self, request, ticket_number):
+        require_detailed_permission(request, "Incident", tab="incidents", action="assign")
         response = super().post(request, ticket_number)
         if response.status_code != status.HTTP_200_OK:
             return response
@@ -166,6 +171,7 @@ class IncidentAssignViewV5(IncidentAssignView):
 
 class IncidentResolveViewV5(IncidentResolveView):
     def post(self, request, ticket_number):
+        require_detailed_permission(request, "Incident", tab="my_tickets", action="close_ticket")
         response = super().post(request, ticket_number)
         if response.status_code != status.HTTP_200_OK:
             return response

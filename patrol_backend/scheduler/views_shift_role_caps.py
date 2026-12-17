@@ -101,6 +101,14 @@ class SiteShiftRoleCapView(APIView):
         return Response(_caps_payload(site, shift, rows))
 
     def put(self, request, site_id):
+        from authapp.permission_catalog import require_detailed_permission
+
+        require_detailed_permission(
+            request,
+            "Organization",
+            tab="sites",
+            action="headcount_caps_save",
+        )
         site = get_site_or_error(site_id)
         _assert_can_manage_caps(request.user, site)
 

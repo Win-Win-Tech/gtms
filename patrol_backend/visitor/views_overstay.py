@@ -75,6 +75,9 @@ class VehicleOverstayWhitelistListCreateView(APIView):
         return Response({"results": data, **meta})
 
     def post(self, request):
+        from authapp.permission_catalog import require_detailed_permission
+
+        require_detailed_permission(request, "Visitor", tab="overstay_whitelist", action="add_vehicle")
         location_id, err = resolve_location_for_request(
             request, request.data.get("location_id")
         )
@@ -155,6 +158,9 @@ class VehicleOverstayWhitelistDetailView(APIView):
     permission_classes = [IsAuthenticated]
 
     def delete(self, request, whitelist_id):
+        from authapp.permission_catalog import require_detailed_permission
+
+        require_detailed_permission(request, "Visitor", tab="overstay_whitelist", action="remove")
         try:
             row = VehicleOverstayWhitelist.objects.get(id=whitelist_id, is_deleted=False)
         except VehicleOverstayWhitelist.DoesNotExist:
@@ -303,9 +309,11 @@ class SiteVehicleOverstayRecipientView(APIView):
 
     def put(self, request):
         from authapp.models import Role
+        from authapp.permission_catalog import require_detailed_permission
         from authapp.site_access import assert_caller_can_access_site, get_site_or_error
         from django.db import transaction
 
+        require_detailed_permission(request, "Visitor", tab="overstay_alert_roles", action="save")
         site_id = request.data.get("site_id")
         if not site_id:
             return Response(

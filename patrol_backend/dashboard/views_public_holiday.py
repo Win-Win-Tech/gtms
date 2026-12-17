@@ -22,6 +22,7 @@ from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
+from authapp.permission_catalog import require_detailed_permission
 from authapp.site_access import allowed_site_qs, assert_caller_can_access_site
 from dashboard.attendance_pa_status import PA_STATUS_LABELS
 from dashboard.models import AttendanceCheckin, CheckInLog, PublicHoliday
@@ -183,9 +184,11 @@ class PublicHolidayViewSet(viewsets.ViewSet):
         return Response(_serialize_holiday(obj))
 
     def create(self, request):
+        require_detailed_permission(request, "Organization", tab="public_holidays", action="add_holidays")
         return self._bulk_save(request)
 
     def partial_update(self, request, pk=None):
+        require_detailed_permission(request, "Organization", tab="public_holidays", action="rename")
         obj, err = self._get_holiday(request, pk)
         if err:
             return err
@@ -261,6 +264,7 @@ class PublicHolidayViewSet(viewsets.ViewSet):
         return Response(payload)
 
     def destroy(self, request, pk=None):
+        require_detailed_permission(request, "Organization", tab="public_holidays", action="delete")
         obj, err = self._get_holiday(request, pk)
         if err:
             return err
@@ -271,6 +275,7 @@ class PublicHolidayViewSet(viewsets.ViewSet):
 
     @action(detail=False, methods=["post"], url_path="bulk")
     def bulk(self, request):
+        require_detailed_permission(request, "Organization", tab="public_holidays", action="add_holidays")
         return self._bulk_save(request)
 
     def _bulk_save(self, request):
@@ -371,6 +376,7 @@ class PublicHolidayViewSet(viewsets.ViewSet):
 
     @action(detail=False, methods=["get"], url_path="template")
     def template(self, request):
+        require_detailed_permission(request, "Organization", tab="public_holidays", action="sample_excel")
         buf = _build_sample_excel()
         response = HttpResponse(
             buf.getvalue(),
@@ -381,6 +387,7 @@ class PublicHolidayViewSet(viewsets.ViewSet):
 
     @action(detail=False, methods=["post"], url_path="upload")
     def upload(self, request):
+        require_detailed_permission(request, "Organization", tab="public_holidays", action="upload_excel")
         location_id = _resolve_org_location_id(request)
         if not location_id:
             return Response({"error": "location_id is required"}, status=status.HTTP_400_BAD_REQUEST)
@@ -487,6 +494,7 @@ class PublicHolidayViewSet(viewsets.ViewSet):
 
     @action(detail=False, methods=["get"], url_path="worked/export-excel")
     def worked_export_excel(self, request):
+        require_detailed_permission(request, "Dashboard", tab="public_holiday_worked", action="export")
         qs = _worked_queryset(request)
         buf = generate_worked_excel(qs, request)
         start = request.query_params.get("start_date") or ""
@@ -505,6 +513,7 @@ class PublicHolidayViewSet(viewsets.ViewSet):
 
     @action(detail=False, methods=["get"], url_path="worked/export-pdf")
     def worked_export_pdf(self, request):
+        require_detailed_permission(request, "Dashboard", tab="public_holiday_worked", action="export")
         qs = _worked_queryset(request)
         buf = generate_worked_pdf(qs, request)
         start = request.query_params.get("start_date") or ""

@@ -7,6 +7,7 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from authapp.permission_catalog import require_any_detailed_permission, require_detailed_permission
 from authapp.site_access import assert_caller_can_access_site, get_site_or_error
 
 from .contact_details import master_is_placeholder
@@ -160,6 +161,7 @@ class VisitorCheckInViewV5(VisitorCheckInView):
 
     def post(self, request):
         try:
+            require_detailed_permission(request, "Visitor", tab="visitor_registration", action="submit")
             site = _require_site(request, required=True)
         except (ValidationError, PermissionDenied) as exc:
             return _v5_error(exc)
@@ -176,6 +178,7 @@ class VisitorInviteCreateViewV5(VisitorInviteCreateView):
 
     def post(self, request):
         try:
+            require_detailed_permission(request, "Visitor", tab="visitor_registration", action="submit")
             site = _require_site(request, required=True)
         except (ValidationError, PermissionDenied) as exc:
             return _v5_error(exc)
@@ -192,6 +195,14 @@ class VisitorCompleteInviteViewV5(VisitorCompleteInviteView):
 
     def post(self, request, entry_id):
         try:
+            require_any_detailed_permission(
+                request,
+                [
+                    ("Visitor", "visitors", None, "verify_arrival"),
+                    ("Visitor", "visitors", None, "edit_invite"),
+                    ("Visitor", "visitor_registration", None, "submit"),
+                ],
+            )
             entry = _base_entry_qs().filter(id=entry_id).first()
             if not entry:
                 return Response(
@@ -291,6 +302,7 @@ class VisitorEntryContactDetailsViewV5(VisitorEntryContactDetailsView):
 
     def _run(self, request, entry_id, *, method):
         try:
+            require_detailed_permission(request, "Visitor", tab="visitors", action="cctv_contact_details")
             entry = _base_entry_qs().filter(id=entry_id).first()
             if not entry:
                 return Response(
@@ -320,6 +332,7 @@ class VisitorSearchViewV5(VisitorSearchView):
 
     def get(self, request):
         try:
+            require_detailed_permission(request, "Visitor", tab="visitor_registration", action="search_visitor")
             site = _require_site(request, required=False)
         except (ValidationError, PermissionDenied) as exc:
             return _v5_error(exc)
@@ -333,6 +346,7 @@ class VisitorEntryExportViewV5(APIView):
 
     def get(self, request):
         try:
+            require_detailed_permission(request, "Visitor", tab="visitors", action="export")
             qs, err = _filtered_entries(request, entry_contact=True)
             if err:
                 return err
@@ -347,6 +361,7 @@ class VisitorEntryExportPdfViewV5(APIView):
 
     def get(self, request):
         try:
+            require_detailed_permission(request, "Visitor", tab="visitors", action="export")
             qs, err = _filtered_entries(request, entry_contact=True)
             if err:
                 return err
@@ -364,6 +379,7 @@ class VisitorEntryExportPdfViewV5(APIView):
 class VisitorApproveViewV5(VisitorApproveView):
     def post(self, request, entry_id):
         try:
+            require_detailed_permission(request, "Visitor", tab="visitors", action="approve")
             entry = _base_entry_qs().filter(id=entry_id).first()
             if entry:
                 _assert_entry_site_access(request, entry)
@@ -376,6 +392,7 @@ class VisitorApproveViewV5(VisitorApproveView):
 class VisitorRevertViewV5(VisitorRevertView):
     def post(self, request, entry_id):
         try:
+            require_detailed_permission(request, "Visitor", tab="visitors", action="revert")
             entry = _base_entry_qs().filter(id=entry_id).first()
             if entry:
                 _assert_entry_site_access(request, entry)
@@ -388,6 +405,7 @@ class VisitorRevertViewV5(VisitorRevertView):
 class VisitorCancelViewV5(VisitorCancelView):
     def post(self, request, entry_id):
         try:
+            require_detailed_permission(request, "Visitor", tab="visitors", action="reject")
             entry = _base_entry_qs().filter(id=entry_id).first()
             if entry:
                 _assert_entry_site_access(request, entry)
@@ -400,6 +418,7 @@ class VisitorCancelViewV5(VisitorCancelView):
 class VisitorRescheduleViewV5(VisitorRescheduleView):
     def post(self, request, entry_id):
         try:
+            require_detailed_permission(request, "Visitor", tab="visitors", action="reschedule")
             entry = _base_entry_qs().filter(id=entry_id).first()
             if entry:
                 _assert_entry_site_access(request, entry)
@@ -412,6 +431,7 @@ class VisitorRescheduleViewV5(VisitorRescheduleView):
 class VisitorCheckOutViewV5(VisitorCheckOutView):
     def post(self, request, entry_id):
         try:
+            require_detailed_permission(request, "Visitor", tab="visitors", action="mark_exit")
             entry = _base_entry_qs().filter(id=entry_id).first()
             if entry:
                 _assert_entry_site_access(request, entry)
@@ -424,6 +444,13 @@ class VisitorCheckOutViewV5(VisitorCheckOutView):
 class VisitorPassDownloadViewV5(VisitorPassDownloadView):
     def get(self, request, entry_id):
         try:
+            require_any_detailed_permission(
+                request,
+                [
+                    ("Visitor", "visitors", None, "download_pass"),
+                    ("Visitor", "visitor_registration", None, "download_pass"),
+                ],
+            )
             entry = _base_entry_qs().filter(id=entry_id).first()
             if entry:
                 _assert_entry_site_access(request, entry)
@@ -520,6 +547,7 @@ class VehicleMovementReportExportViewV5(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
+        require_detailed_permission(request, "Visitor", tab="vehicle_movement", action="export")
         data, error_response = _vehicle_movement_report_from_request_v5(request)
         if error_response:
             return error_response
@@ -530,6 +558,7 @@ class VehicleMovementReportExportPdfViewV5(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
+        require_detailed_permission(request, "Visitor", tab="vehicle_movement", action="export")
         data, error_response = _vehicle_movement_report_from_request_v5(request)
         if error_response:
             return error_response
@@ -576,6 +605,7 @@ class VehicleOverstayReportExportViewV5(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
+        require_detailed_permission(request, "Visitor", tab="vehicle_overstay", action="export")
         data, error_response = _vehicle_overstay_report_from_request_v5(request)
         if error_response:
             return error_response
@@ -586,6 +616,7 @@ class VehicleOverstayReportExportPdfViewV5(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
+        require_detailed_permission(request, "Visitor", tab="vehicle_overstay", action="export")
         data, error_response = _vehicle_overstay_report_from_request_v5(request)
         if error_response:
             return error_response

@@ -1,3 +1,5 @@
+import uuid
+
 from rest_framework import generics, permissions, filters, status, viewsets
 from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
 from rest_framework.response import Response
@@ -66,6 +68,7 @@ def build_flat_profile_data(request, user):
 def build_login_client_fields(request, user):
     """Permissions and flags that login repeats at the top level of `data`."""
     role_permissions = []
+    page_access = {}
     is_allow_webapp = False
     is_allow_edit = False
     is_allow_create = False
@@ -73,6 +76,8 @@ def build_login_client_fields(request, user):
     role_obj = resolve_role_for_user(user)
     if role_obj:
         role_permissions = list(role_obj.pages or [])
+        if isinstance(getattr(role_obj, "page_access", None), dict):
+            page_access = dict(role_obj.page_access)
         is_allow_webapp = bool(role_obj.is_allow_webapp)
         is_allow_edit = bool(role_obj.is_allow_edit)
         is_allow_create = bool(role_obj.is_allow_create)
@@ -142,6 +147,7 @@ def build_login_client_fields(request, user):
         "is_allow_edit": is_allow_edit,
         "is_allow_create": is_allow_create,
         "permissions": role_permissions,
+        "page_access": page_access,
         "is_superuser": user.is_superuser,
         "location_id": str(user.location.id) if user.location else None,
         "timezone": user.timezone,
@@ -158,11 +164,20 @@ def resolve_role_for_user(user):
     Match User.role to a Role row: prefer location-specific copy, then global template (location=NULL).
     Without this, logins fail open (no webapp / no pages) when a location has no Role rows yet.
     """
-    if not user or not user.role:
+    role_name = getattr(user, "role", None) if user else None
+    if not isinstance(role_name, str):
         return None
-    name = user.role.strip()
-    if user.location_id:
-        role_obj = Role.objects.filter(name__iexact=name, location_id=user.location_id).first()
+    name = role_name.strip()
+    if not name:
+        return None
+    loc_id = getattr(user, "location_id", None)
+    if loc_id:
+        try:
+            uuid.UUID(str(loc_id))
+        except (ValueError, TypeError, AttributeError):
+            loc_id = None
+    if loc_id:
+        role_obj = Role.objects.filter(name__iexact=name, location_id=loc_id).first()
         if role_obj:
             return role_obj
     return Role.objects.filter(name__iexact=name, location__isnull=True).first()
@@ -425,9 +440,14 @@ class UserDeleteView(APIView):
 
     def delete(self, request, id):
         try:
+            from authapp.permission_catalog import require_detailed_permission
+
+            require_detailed_permission(request, "Users", tab="user_list", action="delete")
             user = User.objects.get(id=id)
             user.delete(user=request.user)
             return Response(api_response("success", "User deleted successfully", None), status=status.HTTP_204_NO_CONTENT)
+        except PermissionDenied as e:
+            return Response(api_response("error", str(e), None, status.HTTP_403_FORBIDDEN), status=status.HTTP_403_FORBIDDEN)
         except User.DoesNotExist:
             return Response(api_response("error", "User not found", None, status.HTTP_404_NOT_FOUND))
         except Exception as e:
@@ -438,6 +458,9 @@ class ToggleUserActiveView(APIView):
 
     def patch(self, request, id):
         try:
+            from authapp.permission_catalog import require_detailed_permission
+
+            require_detailed_permission(request, "Users", tab="user_list", action="toggle_active")
             user = User.objects.get(id=id)
             user.is_active = not user.is_active
             user.save()
@@ -445,6 +468,8 @@ class ToggleUserActiveView(APIView):
                 "id": str(user.id),
                 "is_active": user.is_active
             }, status.HTTP_200_OK))
+        except PermissionDenied as e:
+            return Response(api_response("error", str(e), None, status.HTTP_403_FORBIDDEN), status=status.HTTP_403_FORBIDDEN)
         except User.DoesNotExist:
             return Response(api_response("error", "User not found", None, status.HTTP_404_NOT_FOUND))
         except Exception as e:
@@ -902,6 +927,7 @@ class RoleViewSet(viewsets.ModelViewSet):
                     'is_allow_edit': g_role.is_allow_edit,
                     'is_allow_create': g_role.is_allow_create,
                     'pages': g_role.pages or [],
+                    'page_access': g_role.page_access or {},
                 },
             )
 
@@ -944,6 +970,9 @@ class RoleViewSet(viewsets.ModelViewSet):
         return user.location
 
     def perform_create(self, serializer):
+        from .permission_catalog import require_detailed_permission
+
+        require_detailed_permission(self.request, "Role Management", action="add_role")
         user = self.request.user
         loc = self._resolve_create_location(user)
         if loc is None and self._normalize_location_id(self.request.query_params.get('location_id')):
@@ -954,6 +983,9 @@ class RoleViewSet(viewsets.ModelViewSet):
             serializer.save(location=loc, is_default=False)
             
     def perform_update(self, serializer):
+        from .permission_catalog import require_detailed_permission
+
+        require_detailed_permission(self.request, "Role Management", action="edit_role")
         user = self.request.user
         instance = self.get_object()
         old_name = instance.name
@@ -967,6 +999,7 @@ class RoleViewSet(viewsets.ModelViewSet):
         new_is_allow_webapp = updated.is_allow_webapp
         new_is_allow_edit = bool(updated.is_allow_edit)
         new_is_allow_create = bool(updated.is_allow_create)
+        new_page_access = updated.page_access or {}
 
         # 1. CASCADE SYSTEM: If a Global Role Template (location=None) is modified
         if updated.location is None:
@@ -975,6 +1008,7 @@ class RoleViewSet(viewsets.ModelViewSet):
             local_roles.update(
                 name=new_name,
                 pages=new_pages,
+                page_access=new_page_access,
                 is_allow_webapp=new_is_allow_webapp,
                 is_allow_edit=new_is_allow_edit,
                 is_allow_create=new_is_allow_create,
@@ -983,19 +1017,37 @@ class RoleViewSet(viewsets.ModelViewSet):
             # Special case: Global Revocation
             # If pages were REMOVED from the Global 'Admin' role, remove them from ALL roles globally
             if old_name.lower() == 'admin':
+                from .permission_catalog import prune_revoked_page_access
+
                 removed_pages = [p for p in old_pages if p not in new_pages]
-                if removed_pages:
+                clear_edit = old_is_allow_edit and not new_is_allow_edit
+                clear_create = old_is_allow_create and not new_is_allow_create
+                if removed_pages or clear_edit or clear_create or new_page_access:
                     all_roles = Role.objects.all().exclude(id=updated.id)
                     for role in all_roles:
-                        if role.pages:
+                        changed_fields = []
+                        if removed_pages and role.pages:
                             updated_pages = [p for p in role.pages if p not in removed_pages]
                             if len(updated_pages) != len(role.pages):
                                 role.pages = updated_pages
-                                role.save()
+                                changed_fields.append("pages")
+                        if isinstance(role.page_access, dict) and len(role.page_access) > 0:
+                            pruned = prune_revoked_page_access(
+                                role.page_access,
+                                removed_pages=removed_pages,
+                                clear_edit=clear_edit,
+                                clear_create=clear_create,
+                                admin_page_access=new_page_access,
+                            )
+                            if pruned != role.page_access:
+                                role.page_access = pruned
+                                changed_fields.append("page_access")
+                        if changed_fields:
+                            role.save(update_fields=changed_fields)
 
-                if old_is_allow_edit and not new_is_allow_edit:
+                if clear_edit:
                     Role.objects.exclude(id=updated.id).update(is_allow_edit=False)
-                if old_is_allow_create and not new_is_allow_create:
+                if clear_create:
                     Role.objects.exclude(id=updated.id).update(is_allow_create=False)
 
         # 2. USER SYNC: If the role name changed, update the string field in the User model
@@ -1005,4 +1057,4 @@ class RoleViewSet(viewsets.ModelViewSet):
                 qs = qs.filter(location_id=updated.location_id)
             elif user.location and not user.is_superuser:
                 qs = qs.filter(location=user.location)
-            qs.update(role=new_name)
+            qs.update(role=new_name)

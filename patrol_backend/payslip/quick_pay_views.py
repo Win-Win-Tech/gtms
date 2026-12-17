@@ -88,6 +88,15 @@ class QuickPayDisbursementViewSet(
         return disbursement, None
 
     def partial_update(self, request, *args, **kwargs):
+        from authapp.permission_catalog import require_detailed_permission
+
+        require_detailed_permission(
+            request,
+            "Payslip",
+            tab="records",
+            nested_tab="quick_pay_disbursements",
+            action="edit",
+        )
         disbursement, err_resp = self._get_disbursement_for_request(kwargs.get("pk"))
         if err_resp:
             return err_resp
@@ -114,6 +123,15 @@ class QuickPayDisbursementViewSet(
         return Response(QuickPayDisbursementSerializer(updated).data)
 
     def destroy(self, request, *args, **kwargs):
+        from authapp.permission_catalog import require_detailed_permission
+
+        require_detailed_permission(
+            request,
+            "Payslip",
+            tab="records",
+            nested_tab="quick_pay_disbursements",
+            action="delete",
+        )
         disbursement, err_resp = self._get_disbursement_for_request(kwargs.get("pk"))
         if err_resp:
             return err_resp
@@ -127,6 +145,15 @@ class QuickPayDisbursementViewSet(
 
     @action(detail=True, methods=["post"], url_path="mark-paid")
     def mark_paid(self, request, pk=None):
+        from authapp.permission_catalog import require_detailed_permission
+
+        require_detailed_permission(
+            request,
+            "Payslip",
+            tab="records",
+            nested_tab="quick_pay_disbursements",
+            action="mark_paid",
+        )
         disbursement, err_resp = self._get_disbursement_for_request(pk)
         if err_resp:
             return err_resp
@@ -151,6 +178,15 @@ class QuickPayDisbursementViewSet(
 
     @action(detail=False, methods=["post"], url_path="bulk-mark-paid")
     def bulk_mark_paid(self, request):
+        from authapp.permission_catalog import require_detailed_permission
+
+        require_detailed_permission(
+            request,
+            "Payslip",
+            tab="records",
+            nested_tab="quick_pay_disbursements",
+            action="bulk_mark_paid",
+        )
         location_id, err = _resolve_location_id(request)
         if err:
             return Response({"error": err}, status=status.HTTP_400_BAD_REQUEST)

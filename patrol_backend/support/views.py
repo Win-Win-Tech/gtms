@@ -6,6 +6,10 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from audit.context import audit_print
+from authapp.permission_catalog import (
+    require_any_detailed_permission,
+    require_detailed_permission,
+)
 
 from .exports import generate_support_excel, generate_support_pdf
 from .models import SupportTicket, TicketAttachment, TicketCategory, TicketComment
@@ -170,6 +174,9 @@ def _create_ticket_from_request(request):
             "Support users cannot raise tickets.",
             code=status.HTTP_403_FORBIDDEN,
         )
+    require_detailed_permission(
+        request, "Support Tickets", tab="tickets", action="raise_ticket"
+    )
     media = _extract_media_uploads(request)
     ser = SupportTicketCreateSerializer(
         data=request.data,
@@ -339,6 +346,13 @@ class TicketCommentCreateView(APIView):
                 "You do not have permission to comment on this ticket.",
                 code=status.HTTP_403_FORBIDDEN,
             )
+        require_any_detailed_permission(
+            request,
+            [
+                ("Support Tickets", "tickets", None, "comment"),
+                ("Support Tickets", "my_tickets", None, "comment"),
+            ],
+        )
         return _add_ticket_comment(request, ticket, return_detail=False)
 
 
@@ -389,6 +403,13 @@ class TicketAttachmentUploadView(APIView):
                 code=status.HTTP_403_FORBIDDEN,
             )
 
+        require_any_detailed_permission(
+            request,
+            [
+                ("Support Tickets", "tickets", None, "attach"),
+                ("Support Tickets", "my_tickets", None, "attach"),
+            ],
+        )
         uploaded = request.FILES.get("file") or request.FILES.get("attachment")
         comment_id = request.data.get("comment_id") or None
         try:
@@ -577,6 +598,13 @@ class TicketActionsView(APIView):
             )
 
         if action == "comment":
+            require_any_detailed_permission(
+                request,
+                [
+                    ("Support Tickets", "tickets", None, "comment"),
+                    ("Support Tickets", "my_tickets", None, "comment"),
+                ],
+            )
             ticket = SupportTicket.objects.filter(pk=pk).first()
             if not ticket:
                 return _err("Ticket not found", code=status.HTTP_404_NOT_FOUND)
@@ -589,6 +617,15 @@ class TicketActionsView(APIView):
             return _add_ticket_comment(request, ticket, return_detail=True)
 
         if action == "reopen":
+            require_any_detailed_permission(
+                request,
+                [
+                    ("Support Tickets", "tickets", None, "reopen"),
+                    ("Support Tickets", "my_tickets", None, "reopen"),
+                    ("Support Tickets", "tickets", None, "close_reopen"),
+                    ("Support Tickets", "my_tickets", None, "close_reopen"),
+                ],
+            )
             comment = request.data.get("comment") or request.data.get("reason") or ""
             target_status = request.data.get("target_status") or request.data.get("status")
             try:
@@ -612,6 +649,13 @@ class TicketActionsView(APIView):
                     ),
                 )
                 return _err("SUPPORT role required.", code=status.HTTP_403_FORBIDDEN)
+            require_any_detailed_permission(
+                request,
+                [
+                    ("Support Tickets", "tickets", None, "pickup"),
+                    ("Support Tickets", "my_tickets", None, "pickup"),
+                ],
+            )
             try:
                 ticket = pickup_ticket(ticket_id=pk, actor=request.user)
             except TicketWorkflowError as exc:
@@ -628,6 +672,13 @@ class TicketActionsView(APIView):
                     ),
                 )
                 return _err("SUPPORT role required.", code=status.HTTP_403_FORBIDDEN)
+            require_any_detailed_permission(
+                request,
+                [
+                    ("Support Tickets", "tickets", None, "assign"),
+                    ("Support Tickets", "my_tickets", None, "assign"),
+                ],
+            )
             assignee_id = request.data.get("assignee_id")
             if not assignee_id:
                 audit_print(
@@ -663,6 +714,13 @@ class TicketActionsView(APIView):
                     ),
                 )
                 return _err("SUPPORT role required.", code=status.HTTP_403_FORBIDDEN)
+            require_any_detailed_permission(
+                request,
+                [
+                    ("Support Tickets", "tickets", None, "assign"),
+                    ("Support Tickets", "my_tickets", None, "assign"),
+                ],
+            )
             assignee_id = request.data.get("assignee_id")
             comment = request.data.get("comment") or ""
             if not assignee_id:
@@ -698,6 +756,13 @@ class TicketActionsView(APIView):
                     ),
                 )
                 return _err("SUPPORT role required.", code=status.HTTP_403_FORBIDDEN)
+            require_any_detailed_permission(
+                request,
+                [
+                    ("Support Tickets", "tickets", None, "resolve"),
+                    ("Support Tickets", "my_tickets", None, "resolve"),
+                ],
+            )
             summary = _resolve_summary_from_data(request.data)
             try:
                 ticket = resolve_ticket(
@@ -717,6 +782,13 @@ class TicketActionsView(APIView):
                     ),
                 )
                 return _err("SUPPORT role required.", code=status.HTTP_403_FORBIDDEN)
+            require_any_detailed_permission(
+                request,
+                [
+                    ("Support Tickets", "tickets", None, "refer_back"),
+                    ("Support Tickets", "my_tickets", None, "refer_back"),
+                ],
+            )
             reason = request.data.get("reason") or request.data.get("comment") or ""
             try:
                 ticket = refer_back_ticket(
@@ -748,6 +820,13 @@ class TicketPickupView(_SupportTicketActionBase):
     """Deprecated — prefer POST .../actions/ with action=pickup."""
 
     def post(self, request, pk):
+        require_any_detailed_permission(
+            request,
+            [
+                ("Support Tickets", "tickets", None, "pickup"),
+                ("Support Tickets", "my_tickets", None, "pickup"),
+            ],
+        )
         return self._run(
             request,
             pk,
@@ -760,6 +839,13 @@ class TicketAssignView(_SupportTicketActionBase):
     """Deprecated — prefer POST .../actions/ with action=assign."""
 
     def post(self, request, pk):
+        require_any_detailed_permission(
+            request,
+            [
+                ("Support Tickets", "tickets", None, "assign"),
+                ("Support Tickets", "my_tickets", None, "assign"),
+            ],
+        )
         assignee_id = request.data.get("assignee_id")
         if not assignee_id:
             return _err("assignee_id is required.", {"assignee_id": ["This field is required."]})
@@ -781,6 +867,13 @@ class TicketTransferView(_SupportTicketActionBase):
     """Deprecated — prefer POST .../actions/ with action=transfer."""
 
     def post(self, request, pk):
+        require_any_detailed_permission(
+            request,
+            [
+                ("Support Tickets", "tickets", None, "assign"),
+                ("Support Tickets", "my_tickets", None, "assign"),
+            ],
+        )
         assignee_id = request.data.get("assignee_id")
         comment = request.data.get("comment") or ""
         if not assignee_id:
@@ -802,6 +895,13 @@ class TicketInvalidateView(_SupportTicketActionBase):
     """Deprecated — prefer POST .../actions/ with action=refer_back."""
 
     def post(self, request, pk):
+        require_any_detailed_permission(
+            request,
+            [
+                ("Support Tickets", "tickets", None, "refer_back"),
+                ("Support Tickets", "my_tickets", None, "refer_back"),
+            ],
+        )
         reason = request.data.get("reason") or request.data.get("comment") or ""
         return self._run(
             request,
@@ -815,6 +915,13 @@ class TicketReferBackView(_SupportTicketActionBase):
     """POST /support/tickets/<id>/refer-back/ — OPEN or IN_PROGRESS, reason required."""
 
     def post(self, request, pk):
+        require_any_detailed_permission(
+            request,
+            [
+                ("Support Tickets", "tickets", None, "refer_back"),
+                ("Support Tickets", "my_tickets", None, "refer_back"),
+            ],
+        )
         reason = request.data.get("reason") or request.data.get("comment") or ""
         return self._run(
             request,
@@ -828,6 +935,13 @@ class TicketResolveView(_SupportTicketActionBase):
     """Deprecated — prefer POST .../actions/ with action=resolve."""
 
     def post(self, request, pk):
+        require_any_detailed_permission(
+            request,
+            [
+                ("Support Tickets", "tickets", None, "resolve"),
+                ("Support Tickets", "my_tickets", None, "resolve"),
+            ],
+        )
         summary = _resolve_summary_from_data(request.data)
         return self._run(
             request,
@@ -850,6 +964,15 @@ class TicketCloseView(APIView):
     parser_classes = [JSONParser, FormParser, MultiPartParser]
 
     def post(self, request, pk):
+        require_any_detailed_permission(
+            request,
+            [
+                ("Support Tickets", "tickets", None, "close"),
+                ("Support Tickets", "my_tickets", None, "close"),
+                ("Support Tickets", "tickets", None, "close_reopen"),
+                ("Support Tickets", "my_tickets", None, "close_reopen"),
+            ],
+        )
         comment = request.data.get("comment") or ""
         media = _extract_media_uploads(request)
         try:
@@ -877,6 +1000,15 @@ class TicketReopenView(APIView):
     throttle_classes = [SupportReopenThrottle]
 
     def post(self, request, pk):
+        require_any_detailed_permission(
+            request,
+            [
+                ("Support Tickets", "tickets", None, "reopen"),
+                ("Support Tickets", "my_tickets", None, "reopen"),
+                ("Support Tickets", "tickets", None, "close_reopen"),
+                ("Support Tickets", "my_tickets", None, "close_reopen"),
+            ],
+        )
         comment = request.data.get("comment") or request.data.get("reason") or ""
         target_status = request.data.get("target_status") or request.data.get("status")
         try:
@@ -924,6 +1056,9 @@ class SupportTicketExportExcelView(APIView):
     def get(self, request):
         if not is_support_console_user(request.user):
             return _err("SUPPORT role required.", code=status.HTTP_403_FORBIDDEN)
+        require_detailed_permission(
+            request, "Support Tickets", tab="reports", action="export"
+        )
         qs = _support_report_queryset(request)
         return generate_support_excel(qs, request)
 
@@ -936,6 +1071,9 @@ class SupportTicketExportPdfView(APIView):
     def get(self, request):
         if not is_support_console_user(request.user):
             return _err("SUPPORT role required.", code=status.HTTP_403_FORBIDDEN)
+        require_detailed_permission(
+            request, "Support Tickets", tab="reports", action="export"
+        )
         qs = _support_report_queryset(request)
         try:
             content, filename = generate_support_pdf(qs, request)

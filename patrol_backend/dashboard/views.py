@@ -8862,6 +8862,15 @@ class AttendanceWeekOffViewSetV2(ViewSet):
 
     @action(detail=False, methods=["get"], url_path="template")
     def template_excel(self, request):
+        from authapp.permission_catalog import require_detailed_permission
+
+        require_detailed_permission(
+            request,
+            "Dashboard",
+            tab="monthly_attendance",
+            nested_tab="weekoffs",
+            action="download_template",
+        )
         scoped_location_id, error_response = _weekoff_resolve_location_id(request)
         if error_response:
             return error_response
@@ -8936,6 +8945,15 @@ class AttendanceWeekOffViewSet(ViewSet):
 
     @action(detail=False, methods=["get"], url_path="template")
     def template_excel(self, request):
+        from authapp.permission_catalog import require_detailed_permission
+
+        require_detailed_permission(
+            request,
+            "Dashboard",
+            tab="monthly_attendance",
+            nested_tab="weekoffs",
+            action="download_template",
+        )
         scoped_location_id, error_response = _weekoff_resolve_location_id(request)
         if error_response:
             return error_response
@@ -9008,6 +9026,15 @@ class AttendanceWeekOffViewSet(ViewSet):
         parser_classes=[MultiPartParser, FormParser],
     )
     def upload_verify(self, request):
+        from authapp.permission_catalog import require_detailed_permission
+
+        require_detailed_permission(
+            request,
+            "Dashboard",
+            tab="monthly_attendance",
+            nested_tab="weekoffs",
+            action="upload_verify",
+        )
         scoped_location_id, error_response = _weekoff_resolve_location_id(request)
         if error_response:
             return error_response
@@ -9080,6 +9107,15 @@ class AttendanceWeekOffViewSet(ViewSet):
 
     @action(detail=False, methods=["post"], url_path="commit")
     def commit(self, request):
+        from authapp.permission_catalog import require_detailed_permission
+
+        require_detailed_permission(
+            request,
+            "Dashboard",
+            tab="monthly_attendance",
+            nested_tab="weekoffs",
+            action="save_weekoffs",
+        )
         scoped_location_id, error_response = _weekoff_resolve_location_id(request)
         if error_response:
             return error_response

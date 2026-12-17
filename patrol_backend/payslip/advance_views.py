@@ -64,6 +64,15 @@ class PayrollAdvanceViewSet(AdminOnlyMixin, viewsets.ModelViewSet):
         return qs.order_by("-advance_date", "-created_on")
 
     def create(self, request, *args, **kwargs):
+        from authapp.permission_catalog import require_any_detailed_permission
+
+        require_any_detailed_permission(
+            request,
+            [
+                ("Payslip", "advances", "settlement_summary", "give_advance"),
+                ("Payslip", "advances", "recent_advances", "give_advance"),
+            ],
+        )
         serializer = PayrollAdvanceCreateSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data
@@ -112,6 +121,9 @@ class PayrollAdvanceViewSet(AdminOnlyMixin, viewsets.ModelViewSet):
         return advance, None
 
     def partial_update(self, request, *args, **kwargs):
+        from authapp.permission_catalog import require_detailed_permission
+
+        require_detailed_permission(request, "Payslip", tab="advances", nested_tab="recent_advances", action="edit")
         advance, err_resp = self._get_advance_for_request(kwargs.get("pk"))
         if err_resp:
             return err_resp
@@ -137,6 +149,9 @@ class PayrollAdvanceViewSet(AdminOnlyMixin, viewsets.ModelViewSet):
         return Response(PayrollAdvanceSerializer(updated).data)
 
     def destroy(self, request, *args, **kwargs):
+        from authapp.permission_catalog import require_detailed_permission
+
+        require_detailed_permission(request, "Payslip", tab="advances", nested_tab="recent_advances", action="delete")
         advance, err_resp = self._get_advance_for_request(kwargs.get("pk"))
         if err_resp:
             return err_resp

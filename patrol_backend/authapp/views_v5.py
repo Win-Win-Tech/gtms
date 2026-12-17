@@ -9,6 +9,7 @@ from rest_framework.views import APIView
 from patrol_backend.utils.response import api_response
 
 from .models import User
+from .permission_catalog import require_detailed_permission
 from .serializers_v5 import UserListSerializerV5, UserSerializerV5
 from .site_access import (
     assert_caller_can_access_site,
@@ -32,11 +33,19 @@ class UserCreateViewV5(UserCreateView):
 
     def create(self, request, *args, **kwargs):
         try:
+            require_detailed_permission(request, "Users", tab="user_list", action="create")
+            if "face_photo" in getattr(request, "FILES", {}) or "face_photo" in request.data:
+                require_detailed_permission(request, "Users", tab="user_list", action="face_photo")
             serializer = self.get_serializer(data=request.data)
             serializer.is_valid(raise_exception=True)
             self.perform_create(serializer)
             return Response(
                 api_response("success", "User created successfully", serializer.data, status.HTTP_201_CREATED)
+            )
+        except PermissionDenied as e:
+            return Response(
+                api_response("error", str(e), None, status.HTTP_403_FORBIDDEN),
+                status=status.HTTP_403_FORBIDDEN,
             )
         except ValidationError as e:
             return Response(
@@ -59,6 +68,13 @@ class UserUpdateViewV5(UserUpdateView):
 
     def update(self, request, *args, **kwargs):
         try:
+            require_detailed_permission(request, "Users", tab="user_list", action="edit")
+            if (
+                "face_photo" in getattr(request, "FILES", {})
+                or "face_photo" in request.data
+                or request.data.get("remove_face_photo")
+            ):
+                require_detailed_permission(request, "Users", tab="user_list", action="face_photo")
             partial = kwargs.pop("partial", False)
             instance = self.get_object()
             serializer = self.get_serializer(instance, data=request.data, partial=partial)
@@ -66,6 +82,11 @@ class UserUpdateViewV5(UserUpdateView):
             self.perform_update(serializer)
             return Response(
                 api_response("success", "User updated successfully", serializer.data, status.HTTP_200_OK)
+            )
+        except PermissionDenied as e:
+            return Response(
+                api_response("error", str(e), None, status.HTTP_403_FORBIDDEN),
+                status=status.HTTP_403_FORBIDDEN,
             )
         except User.DoesNotExist:
             return Response(
@@ -248,6 +269,7 @@ class MySitesViewV5(APIView):
             "last_selected_site_id": ids["last_selected_site_id"],
             "last_selected_site_name": ids["last_selected_site_name"],
             "permissions": settings.get("permissions", []),
+            "page_access": settings.get("page_access", {}),
             "is_allow_webapp": settings.get("is_allow_webapp", False),
             "is_allow_edit": settings.get("is_allow_edit", False),
             "is_allow_create": settings.get("is_allow_create", False),

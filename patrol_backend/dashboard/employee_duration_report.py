@@ -19,6 +19,7 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
 from authapp.models import User
+from authapp.permission_catalog import require_detailed_permission
 from dashboard.models import AttendanceCheckin
 from dashboard.site_filter import (
     filter_users_queryset_for_site_scope,
@@ -371,6 +372,7 @@ class EmployeeDurationViewSet(viewsets.ViewSet):
 
     @action(detail=False, methods=["get"], url_path="export-excel")
     def export_excel(self, request):
+        require_detailed_permission(request, "Dashboard", tab="employee_duration", action="export")
         data = build_employee_duration_rows(request, paginate=False)
         if data.get("error"):
             return Response({"error": data["error"]}, status=status.HTTP_400_BAD_REQUEST)
@@ -386,6 +388,7 @@ class EmployeeDurationViewSet(viewsets.ViewSet):
 
     @action(detail=False, methods=["get"], url_path="export-pdf")
     def export_pdf(self, request):
+        require_detailed_permission(request, "Dashboard", tab="employee_duration", action="export")
         data = build_employee_duration_rows(request, paginate=False)
         if data.get("error"):
             return Response({"error": data["error"]}, status=status.HTTP_400_BAD_REQUEST)
