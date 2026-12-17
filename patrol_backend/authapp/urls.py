@@ -12,6 +12,8 @@ from .views import (
     UserByRoleView,
     TimezoneListView,
     RoleViewSet,
+    RoleReportColumnConfigView,
+    RoleReportColumnBulkApplyView,
     MobileSelfProfileView,
     RefreshTokenView,
     MobileConsentView,
@@ -57,6 +59,8 @@ urlpatterns = [
     path('auth/v5/users/<uuid:id>/', UserUpdateViewV5.as_view(), name='update_user_v5'),
     path('users/v5/by-role/', UserByRoleViewV5.as_view(), name='users-by-role-v5'),
     path('auth/v5/my-sites/', MySitesViewV5.as_view(), name='my_sites_v5'),
+    path('auth/report-columns/', RoleReportColumnConfigView.as_view(), name='role_report_columns'),
+    path('auth/report-columns/bulk-apply/', RoleReportColumnBulkApplyView.as_view(), name='role_report_columns_bulk_apply'),
     path('', include(router.urls)),
 ]
 

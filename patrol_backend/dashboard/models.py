@@ -91,6 +91,20 @@ class AttendanceCheckin(models.Model):
 
     created_on = models.DateTimeField(auto_now_add=True)
     modified_on = models.DateTimeField(auto_now=True)
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="attendance_checkins_created",
+    )
+    modified_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="attendance_checkins_modified",
+    )
     edited_by = models.ForeignKey(
         settings.AUTH_USER_MODEL,
         on_delete=models.SET_NULL,
@@ -100,6 +114,7 @@ class AttendanceCheckin(models.Model):
     )
     edited_on = models.DateTimeField(null=True, blank=True, db_index=True)
     edit_reason = models.TextField(null=True, blank=True)
+    is_regularised = models.BooleanField(default=False, db_index=True)
 
     def save(self, *args, **kwargs):
         """Auto update status based on checkin/checkout"""
@@ -135,7 +150,16 @@ class AttendanceCheckin(models.Model):
         ]
 
 
+class ActiveCheckInLogManager(models.Manager):
+    """Default manager returning only non-deleted punches so soft-deleted rows never affect totals."""
+
+    def get_queryset(self):
+        return super().get_queryset().filter(is_deleted=False)
+
+
 class CheckInLog(models.Model):
+    objects = ActiveCheckInLogManager()
+    all_objects = models.Manager()
     guard = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE)
     assignment = models.ForeignKey("scheduler.Assignment", on_delete=models.CASCADE)
     shift = models.ForeignKey("scheduler.Shift", on_delete=models.CASCADE)
@@ -176,6 +200,42 @@ class CheckInLog(models.Model):
         blank=True,
         db_index=True,
     )
+
+    # Regularisation & soft-delete audit tracking
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="checkin_logs_created",
+    )
+    modified_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="checkin_logs_modified",
+    )
+    edited_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="checkin_logs_edited",
+    )
+    edited_on = models.DateTimeField(null=True, blank=True)
+    edit_reason = models.TextField(null=True, blank=True)
+    is_regularised = models.BooleanField(default=False, db_index=True)
+    original_timestamp = models.DateTimeField(null=True, blank=True)
+    is_deleted = models.BooleanField(default=False, db_index=True)
+    deleted_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="checkin_logs_deleted",
+    )
+    deleted_on = models.DateTimeField(null=True, blank=True)
 
     def __str__(self):
         return f"{self.guard} - {self.type} (auto={self.is_auto_checkout}) @ {self.timestamp}"
@@ -222,6 +282,23 @@ class AttendanceWeekOff(models.Model):
     )
     created_on = models.DateTimeField(auto_now_add=True)
     modified_on = models.DateTimeField(auto_now=True)
+    modified_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="attendance_weekoffs_modified",
+    )
+    edited_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="attendance_weekoffs_edited",
+    )
+    edited_on = models.DateTimeField(null=True, blank=True)
+    edit_reason = models.TextField(null=True, blank=True)
+    is_regularised = models.BooleanField(default=False, db_index=True)
 
     class Meta:
         constraints = [
@@ -289,3 +366,61 @@ class PublicHoliday(models.Model):
     def __str__(self):
         vendor_bit = f" / {self.vendor_id}" if self.vendor_id else " / all"
         return f"{self.holiday_date} {self.name} @ {self.site_id}{vendor_bit}"
+
+
+class EditReasonHistory(models.Model):
+    """Common chronological history of regularisation & edit reasons across entities."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    entity_type = models.CharField(max_length=32, db_index=True)
+    target_id = models.CharField(max_length=64, db_index=True)
+    attendance_checkin = models.ForeignKey(
+        "dashboard.AttendanceCheckin",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="edit_reason_history",
+    )
+    assignment_id = models.UUIDField(null=True, blank=True, db_index=True)
+    target_user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="edit_reason_history_subject",
+    )
+    org_location = models.ForeignKey(
+        "scheduler.Location",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="edit_reason_history",
+    )
+    site = models.ForeignKey(
+        "scheduler.LocationSite",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="edit_reason_history",
+    )
+    action = models.CharField(max_length=48, db_index=True)
+    target_date = models.DateField(null=True, blank=True, db_index=True)
+    reason = models.TextField()
+    performed_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="edit_reason_history_performed",
+    )
+    performed_on = models.DateTimeField(default=timezone.now, db_index=True)
+
+    class Meta:
+        indexes = [
+            models.Index(fields=["entity_type", "target_id", "-performed_on"]),
+            models.Index(fields=["target_user", "target_date", "-performed_on"]),
+            models.Index(fields=["org_location", "-performed_on"]),
+        ]
+
+    def __str__(self):
+        return f"{self.entity_type}:{self.action} ({self.target_id})"

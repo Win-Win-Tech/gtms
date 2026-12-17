@@ -42,7 +42,53 @@ def _parse_bool(value, default=None):
     return str(value).strip().lower() in ("1", "true", "yes", "on")
 
 
-class UserSerializerV5(UserSerializer):
+def _actor_display_name(user):
+    if not user:
+        return None
+    return (getattr(user, "name", None) or "").strip() or getattr(user, "email", None)
+
+
+class _UserAuditFieldsMixin(serializers.Serializer):
+    """Read-only user audit metadata exposed on v5 user serializers."""
+
+    created_by = serializers.UUIDField(source="created_by_id", read_only=True, allow_null=True)
+    created_by_name = serializers.SerializerMethodField()
+    modified_by = serializers.UUIDField(source="modified_by_id", read_only=True, allow_null=True)
+    modified_by_name = serializers.SerializerMethodField()
+    edited_by = serializers.UUIDField(source="edited_by_id", read_only=True, allow_null=True)
+    edited_by_name = serializers.SerializerMethodField()
+    edited_on = serializers.SerializerMethodField()
+    edit_reason = serializers.CharField(read_only=True, allow_null=True)
+
+    def get_edited_on(self, obj):
+        edited_on = getattr(obj, "edited_on", None)
+        if not edited_on:
+            return None
+        from patrol_backend.utils.timezone_utils import get_user_timezone_from_request, to_user_timezone
+
+        request = self.context.get("request")
+        org_tz = get_user_timezone_from_request(
+            request, location_id=getattr(obj, "location_id", None)
+        )
+        return to_user_timezone(edited_on, org_tz).isoformat()
+
+    def get_created_by_name(self, obj):
+        return _actor_display_name(
+            getattr(obj, "created_by", None) if getattr(obj, "created_by_id", None) else None
+        )
+
+    def get_modified_by_name(self, obj):
+        return _actor_display_name(
+            getattr(obj, "modified_by", None) if getattr(obj, "modified_by_id", None) else None
+        )
+
+    def get_edited_by_name(self, obj):
+        return _actor_display_name(
+            getattr(obj, "edited_by", None) if getattr(obj, "edited_by_id", None) else None
+        )
+
+
+class UserSerializerV5(_UserAuditFieldsMixin, UserSerializer):
     site_ids = serializers.ListField(
         child=serializers.UUIDField(),
         write_only=True,
@@ -57,6 +103,21 @@ class UserSerializerV5(UserSerializer):
             "site_ids",
             "all_org_sites",
             "assigned_sites",
+            "created_by",
+            "created_by_name",
+            "modified_by",
+            "modified_by_name",
+            "edited_by",
+            "edited_by_name",
+            "edited_on",
+            "edit_reason",
+        ]
+        read_only_fields = list(UserSerializer.Meta.read_only_fields) + [
+            "created_by",
+            "modified_by",
+            "edited_by",
+            "edited_on",
+            "edit_reason",
         ]
 
     def to_internal_value(self, data):
@@ -137,7 +198,7 @@ class UserSerializerV5(UserSerializer):
         return user
 
 
-class UserListSerializerV5(UserListSerializer):
+class UserListSerializerV5(_UserAuditFieldsMixin, UserListSerializer):
     all_org_sites = serializers.BooleanField(read_only=True)
     site_ids = serializers.SerializerMethodField()
     assigned_sites = serializers.SerializerMethodField()
@@ -147,6 +208,21 @@ class UserListSerializerV5(UserListSerializer):
             "all_org_sites",
             "site_ids",
             "assigned_sites",
+            "created_by",
+            "created_by_name",
+            "modified_by",
+            "modified_by_name",
+            "edited_by",
+            "edited_by_name",
+            "edited_on",
+            "edit_reason",
+        ]
+        read_only_fields = [
+            "created_by",
+            "modified_by",
+            "edited_by",
+            "edited_on",
+            "edit_reason",
         ]
 
     def get_site_ids(self, obj):

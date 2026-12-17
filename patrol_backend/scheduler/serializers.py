@@ -378,9 +378,27 @@ class ShiftSerializer(serializers.ModelSerializer):
 #         fields = '__all__'
 
 class AssignmentSerializer(serializers.ModelSerializer):
+    reason = serializers.CharField(
+        write_only=True, required=False, allow_blank=True, allow_null=True
+    )
+
     class Meta:
         model = Assignment
         fields = '__all__'
+        read_only_fields = [
+            'id',
+            'created_on',
+            'modified_on',
+            'created_by',
+            'modified_by',
+            'deleted_by',
+            'deleted_on',
+            'is_deleted',
+            'edited_by',
+            'edited_on',
+            'is_regularised',
+            'edit_reason',
+        ]
     # New fields for extended info
     shift_details = serializers.SerializerMethodField()
     checkpoint_details = serializers.SerializerMethodField()
@@ -491,6 +509,29 @@ class AssignmentSerializer(serializers.ModelSerializer):
                 {"detail": f"Guard {guard} already has an overlapping assignment."}
             )
 
+        return data
+
+    def create(self, validated_data):
+        validated_data.pop('reason', None)
+        return super().create(validated_data)
+
+    def update(self, instance, validated_data):
+        validated_data.pop('reason', None)
+        return super().update(instance, validated_data)
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        edited_on = getattr(instance, "edited_on", None)
+        if edited_on:
+            from patrol_backend.utils.timezone_utils import get_user_timezone_from_request, to_user_timezone
+
+            request = self.context.get("request")
+            loc_id = (
+                getattr(getattr(instance, "shift", None), "location_id", None)
+                or getattr(getattr(instance, "guard", None), "location_id", None)
+            )
+            org_tz = get_user_timezone_from_request(request, location_id=loc_id)
+            data["edited_on"] = to_user_timezone(edited_on, org_tz).isoformat()
         return data
 
 class CheckpointSerializer(serializers.ModelSerializer):

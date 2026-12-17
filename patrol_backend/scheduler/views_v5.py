@@ -2,9 +2,11 @@
 
 from calendar import monthrange
 from collections import defaultdict
+from collections.abc import Mapping
 from datetime import date, datetime
 
 from django.http import HttpResponse
+from django.utils import timezone
 from openpyxl import Workbook
 from rest_framework import permissions, status
 from rest_framework.decorators import action
@@ -18,6 +20,7 @@ from authapp.site_access import (
     get_site_or_error,
     is_org_admin,
 )
+from dashboard.regularisation import record_edit_reason, require_reason
 from scheduler.daily_site import clear_daily_sites
 from scheduler.models import Assignment, AssignmentDailySite
 from scheduler.serializers_v5 import AssignmentSerializerV5
@@ -117,8 +120,43 @@ class AssignmentViewSetV5(AssignmentViewSet):
 
     def get_queryset(self):
         return self._filter_by_posted_site(
-            super().get_queryset().prefetch_related("daily_sites__site")
+            super()
+            .get_queryset()
+            .select_related("created_by", "modified_by", "edited_by")
+            .prefetch_related("daily_sites__site")
         )
+
+    @staticmethod
+    def _assignment_site(instance):
+        direct = getattr(instance, "site", None)
+        if direct is not None:
+            return direct
+        if getattr(instance, "pk", None):
+            daily = instance.daily_sites.select_related("site").first()
+            if daily is not None:
+                return daily.site
+        return None
+
+    @staticmethod
+    def _assignment_org_location(instance):
+        if getattr(instance, "location_id", None) and instance.location is not None:
+            return instance.location
+        if getattr(instance, "shift_id", None) and getattr(instance, "shift", None) is not None:
+            return instance.shift.location
+        return None
+
+    @staticmethod
+    def _extract_optional_reason(data):
+        if not isinstance(data, Mapping):
+            return ""
+        raw = data.get("reason")
+        if raw is None:
+            raw = data.get("edit_reason")
+        return raw.strip() if isinstance(raw, str) else ""
+
+    def _authenticated_actor(self):
+        user = getattr(self.request, "user", None)
+        return user if user is not None and getattr(user, "is_authenticated", False) else None
 
     def list(self, request, *args, **kwargs):
         try:
@@ -127,6 +165,40 @@ class AssignmentViewSetV5(AssignmentViewSet):
             return Response(e.detail, status=status.HTTP_400_BAD_REQUEST)
         except PermissionDenied as e:
             return Response({"error": str(e)}, status=status.HTTP_403_FORBIDDEN)
+
+    def perform_create(self, serializer):
+        actor = self._authenticated_actor()
+        reason = self._extract_optional_reason(self.request.data)
+        save_kwargs = {
+            "created_by": actor,
+            "modified_by": actor,
+        }
+        now_ts = timezone.now()
+        if reason:
+            save_kwargs.update({
+                "edit_reason": reason,
+                "edited_by": actor,
+                "edited_on": now_ts,
+                "is_regularised": True,
+            })
+        instance = serializer.save(**save_kwargs)
+        if reason:
+            loc_id = getattr(getattr(instance, "shift", None), "location_id", None) or getattr(
+                getattr(instance, "guard", None), "location_id", None
+            )
+            record_edit_reason(
+                entity_type="assignment",
+                target_id=instance.id,
+                assignment_id=instance.id,
+                action="create_assignment",
+                reason=reason,
+                performed_by=actor,
+                performed_on=now_ts,
+                target_user_id=getattr(instance, "guard_id", None),
+                org_location_id=loc_id,
+                site_id=getattr(instance, "site_id", None),
+                target_date=getattr(instance, "start_date", None),
+            )
 
     def create(self, request, *args, **kwargs):
         try:
@@ -139,11 +211,40 @@ class AssignmentViewSetV5(AssignmentViewSet):
         except ValidationError as e:
             return Response(e.detail, status=status.HTTP_400_BAD_REQUEST)
 
+    def perform_update(self, serializer):
+        reason = require_reason(self.request.data)
+        actor = self._authenticated_actor()
+        now_ts = timezone.now()
+        instance = serializer.save(
+            modified_by=actor,
+            edited_by=actor,
+            edited_on=now_ts,
+            edit_reason=reason,
+            is_regularised=True,
+        )
+        loc_id = getattr(getattr(instance, "shift", None), "location_id", None) or getattr(
+            getattr(instance, "guard", None), "location_id", None
+        )
+        record_edit_reason(
+            entity_type="assignment",
+            target_id=instance.id,
+            assignment_id=instance.id,
+            action="edit_assignment",
+            reason=reason,
+            performed_by=actor,
+            performed_on=now_ts,
+            target_user_id=getattr(instance, "guard_id", None),
+            org_location_id=loc_id,
+            site_id=getattr(instance, "site_id", None),
+            target_date=getattr(instance, "start_date", None),
+        )
+
     def update(self, request, *args, **kwargs):
         try:
             from authapp.permission_catalog import require_detailed_permission
 
             require_detailed_permission(request, "Users", tab="assign_shift", action="edit_assignment")
+            require_reason(request.data)
             return super().update(request, *args, **kwargs)
         except PermissionDenied as e:
             return Response({"error": str(e)}, status=status.HTTP_403_FORBIDDEN)
@@ -151,12 +252,49 @@ class AssignmentViewSetV5(AssignmentViewSet):
             return Response(e.detail, status=status.HTTP_400_BAD_REQUEST)
 
     def destroy(self, request, *args, **kwargs):
-        from authapp.permission_catalog import require_detailed_permission
+        try:
+            from authapp.permission_catalog import require_detailed_permission
 
-        require_detailed_permission(request, "Users", tab="assign_shift", action="delete_assignment")
-        instance = self.get_object()
-        clear_daily_sites(instance)
-        return super().destroy(request, *args, **kwargs)
+            require_detailed_permission(request, "Users", tab="assign_shift", action="delete_assignment")
+            body_reason = self._extract_optional_reason(request.data)
+            if body_reason:
+                reason = require_reason({"reason": body_reason})
+            else:
+                qp_reason = request.query_params.get("reason") or request.query_params.get("edit_reason")
+                reason = require_reason({"reason": qp_reason})
+
+            instance = self.get_object()
+
+            clear_daily_sites(instance)
+            actor = self._authenticated_actor()
+            now_ts = timezone.now()
+            loc_id = getattr(getattr(instance, "shift", None), "location_id", None) or getattr(
+                getattr(instance, "guard", None), "location_id", None
+            )
+            record_edit_reason(
+                entity_type="assignment",
+                target_id=instance.id,
+                assignment_id=instance.id,
+                action="delete_assignment",
+                reason=reason,
+                performed_by=actor,
+                performed_on=now_ts,
+                target_user_id=getattr(instance, "guard_id", None),
+                org_location_id=loc_id,
+                site_id=getattr(instance, "site_id", None),
+                target_date=getattr(instance, "start_date", None),
+            )
+            instance.edited_by = actor
+            instance.edited_on = now_ts
+            instance.edit_reason = reason
+            instance.is_regularised = True
+            instance.modified_by = actor
+            instance.delete(user=actor)
+            return Response(status=status.HTTP_204_NO_CONTENT)
+        except PermissionDenied as e:
+            return Response({"error": str(e)}, status=status.HTTP_403_FORBIDDEN)
+        except ValidationError as e:
+            return Response(e.detail, status=status.HTTP_400_BAD_REQUEST)
 
     @action(detail=False, methods=["get"], url_path="by-guard/(?P<guard_id>[^/.]+)")
     def by_guard(self, request, guard_id=None):
@@ -170,8 +308,10 @@ class AssignmentViewSetV5(AssignmentViewSet):
             except (TypeError, ValueError):
                 offset = 0
 
-            qs = Assignment.objects.filter(guard_id=guard_id, is_deleted=False).prefetch_related(
-                "daily_sites__site"
+            qs = (
+                Assignment.objects.filter(guard_id=guard_id, is_deleted=False)
+                .select_related("created_by", "modified_by", "edited_by")
+                .prefetch_related("daily_sites__site")
             )
             qs = self._filter_by_posted_site(qs).order_by("-start_date", "-end_date", "-created_on")
             total = qs.count()
@@ -204,11 +344,42 @@ class AssignmentViewSetV5(AssignmentViewSet):
 
         created = []
         errors = []
+        actor = self._authenticated_actor()
         for idx, data in enumerate(assignments_data):
             serializer = self.get_serializer(data=data)
             if serializer.is_valid():
                 try:
-                    serializer.save()
+                    save_kwargs = {
+                        "created_by": actor,
+                        "modified_by": actor,
+                    }
+                    reason = self._extract_optional_reason(data)
+                    now_ts = timezone.now()
+                    if reason:
+                        save_kwargs.update({
+                            "edit_reason": reason,
+                            "edited_by": actor,
+                            "edited_on": now_ts,
+                            "is_regularised": True,
+                        })
+                    instance = serializer.save(**save_kwargs)
+                    if reason:
+                        loc_id = getattr(getattr(instance, "shift", None), "location_id", None) or getattr(
+                            getattr(instance, "guard", None), "location_id", None
+                        )
+                        record_edit_reason(
+                            entity_type="assignment",
+                            target_id=instance.id,
+                            assignment_id=instance.id,
+                            action="create_assignment",
+                            reason=reason,
+                            performed_by=actor,
+                            performed_on=now_ts,
+                            target_user_id=getattr(instance, "guard_id", None),
+                            org_location_id=loc_id,
+                            site_id=getattr(instance, "site_id", None),
+                            target_date=getattr(instance, "start_date", None),
+                        )
                     created.append(serializer.data)
                 except ValidationError as e:
                     errors.append({

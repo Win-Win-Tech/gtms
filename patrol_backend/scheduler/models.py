@@ -561,6 +561,16 @@ class Assignment(models.Model):
         blank=True,
         related_name="assignment_modified"
     )
+    is_regularised = models.BooleanField(default=False, db_index=True)
+    edited_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="assignment_edits"
+    )
+    edited_on = models.DateTimeField(null=True, blank=True)
+    edit_reason = models.TextField(null=True, blank=True)
 
     # Soft delete
     is_deleted = models.BooleanField(default=False)

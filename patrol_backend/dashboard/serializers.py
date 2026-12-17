@@ -27,37 +27,65 @@ def _get_site_setting_int_local(key, location_id=None, default_value=None, site_
         return default_value
 
 
+def _log_audit_meta(log, user_tz):
+    """Extract regularisation audit metadata from a CheckInLog without raising on missing relations."""
+    if log is None:
+        return {
+            "is_regularised": False,
+            "edit_reason": None,
+            "original_timestamp": None,
+            "edited_by_name": None,
+            "edited_on": None,
+        }
+    edited_by_name = None
+    if getattr(log, "edited_by_id", None):
+        edited_by_obj = getattr(log, "edited_by", None)
+        edited_by_name = getattr(edited_by_obj, "name", None) if edited_by_obj else None
+    orig_ts = getattr(log, "original_timestamp", None)
+    edited_on = getattr(log, "edited_on", None)
+    return {
+        "is_regularised": bool(
+            getattr(log, "is_regularised", False)
+            or getattr(log, "edited_by_id", None)
+            or edited_on
+        ),
+        "edit_reason": getattr(log, "edit_reason", None) or None,
+        "original_timestamp": to_user_timezone(orig_ts, user_tz).isoformat() if orig_ts else None,
+        "edited_by_name": edited_by_name,
+        "edited_on": to_user_timezone(edited_on, user_tz).isoformat() if edited_on else None,
+    }
+
+
 def _build_log_pairs(logs, user_tz):
     """Pair checkin→checkout in order. Leftover checkouts (no open checkin, or not after it) stay unpaired."""
     pairs = []
     open_checkin = None
-    open_checkin_id = None
+    open_checkin_log = None
     for log in logs:
         if log.type == "checkin":
             if open_checkin is not None:
                 pairs.append(_log_pair_payload(
-                    user_tz, checkin_ts=open_checkin, checkin_id=open_checkin_id
+                    user_tz, checkin_log=open_checkin_log
                 ))
             open_checkin = log.timestamp
-            open_checkin_id = log.id
+            open_checkin_log = log
         elif log.type == "checkout":
             if open_checkin is not None and log.timestamp > open_checkin:
                 duration_minutes = int((log.timestamp - open_checkin).total_seconds() // 60)
                 pairs.append(_log_pair_payload(
                     user_tz,
-                    checkin_ts=open_checkin,
-                    checkin_id=open_checkin_id,
+                    checkin_log=open_checkin_log,
                     checkout_log=log,
                     duration_minutes=duration_minutes,
                 ))
                 open_checkin = None
-                open_checkin_id = None
+                open_checkin_log = None
             else:
                 pairs.append(_log_pair_payload(user_tz, checkout_log=log))
 
     if open_checkin is not None:
         pairs.append(_log_pair_payload(
-            user_tz, checkin_ts=open_checkin, checkin_id=open_checkin_id
+            user_tz, checkin_log=open_checkin_log
         ))
     return pairs
 
@@ -65,14 +93,21 @@ def _build_log_pairs(logs, user_tz):
 def _log_pair_payload(
     user_tz,
     *,
+    checkin_log=None,
     checkin_ts=None,
     checkin_id=None,
     checkout_log=None,
     duration_minutes=None,
 ):
+    if checkin_log is not None:
+        checkin_ts = checkin_log.timestamp
+        checkin_id = checkin_log.id
     checkout_ts = checkout_log.timestamp if checkout_log is not None else None
     checkout_id = checkout_log.id if checkout_log is not None else None
+    in_meta = _log_audit_meta(checkin_log, user_tz)
+    out_meta = _log_audit_meta(checkout_log, user_tz)
     return {
+        "id": str(checkin_id) if checkin_id else (str(checkout_id) if checkout_id else None),
         "checkin_id": str(checkin_id) if checkin_id else None,
         "checkout_id": str(checkout_id) if checkout_id else None,
         "checkin_time": to_user_timezone(checkin_ts, user_tz).isoformat() if checkin_ts else None,
@@ -86,6 +121,21 @@ def _log_pair_payload(
             else None
         ),
         "auto_checkout_reason": (checkout_log.auto_checkout_reason if checkout_log else None) or None,
+        "is_regularised": bool(in_meta["is_regularised"] or out_meta["is_regularised"]),
+        "edit_reason": out_meta["edit_reason"] or in_meta["edit_reason"],
+        "original_timestamp": out_meta["original_timestamp"] or in_meta["original_timestamp"],
+        "edited_by_name": out_meta["edited_by_name"] or in_meta["edited_by_name"],
+        "edited_on": out_meta["edited_on"] or in_meta["edited_on"],
+        "checkin_is_regularised": in_meta["is_regularised"],
+        "checkin_edit_reason": in_meta["edit_reason"],
+        "checkin_original_timestamp": in_meta["original_timestamp"],
+        "checkin_edited_by_name": in_meta["edited_by_name"],
+        "checkin_edited_on": in_meta["edited_on"],
+        "checkout_is_regularised": out_meta["is_regularised"],
+        "checkout_edit_reason": out_meta["edit_reason"],
+        "checkout_original_timestamp": out_meta["original_timestamp"],
+        "checkout_edited_by_name": out_meta["edited_by_name"],
+        "checkout_edited_on": out_meta["edited_on"],
     }
 
 class AttendanceCheckinSerializer(serializers.ModelSerializer):
@@ -102,7 +152,12 @@ class AttendanceCheckinSerializer(serializers.ModelSerializer):
         # Get user timezone from request context
         request = self.context.get('request')
         if request:
-            user_tz = get_user_timezone_from_request(request)
+            user_tz = get_user_timezone_from_request(
+                request,
+                location_id=getattr(instance, "org_location_id", None)
+                or request.query_params.get("location")
+                or request.query_params.get("location_id"),
+            )
             
             # Convert datetime fields to user timezone
             if instance.checkin_time:
@@ -188,7 +243,12 @@ class AttendanceCheckinDashboardSerializer(serializers.ModelSerializer):
         # Get user timezone from request context
         request = self.context.get('request')
         if request:
-            user_tz = get_user_timezone_from_request(request)
+            user_tz = get_user_timezone_from_request(
+                request,
+                location_id=getattr(instance, "org_location_id", None)
+                or request.query_params.get("location")
+                or request.query_params.get("location_id"),
+            )
             
             # Convert datetime fields to user timezone
             if instance.checkin_time:
@@ -279,7 +339,12 @@ class AttendanceCheckinDashboardV3Serializer(serializers.ModelSerializer):
         request = self.context.get('request')
         if not request:
             return []
-        user_tz = get_user_timezone_from_request(request)
+        user_tz = get_user_timezone_from_request(
+            request,
+            location_id=getattr(obj, "org_location_id", None)
+            or request.query_params.get("location")
+            or request.query_params.get("location_id"),
+        )
         source_dt = obj.checkin_time or obj.created_on
         if not source_dt:
             return []
@@ -320,7 +385,12 @@ class AttendanceCheckinDashboardV3Serializer(serializers.ModelSerializer):
         data = super().to_representation(instance)
         request = self.context.get('request')
         if request:
-            user_tz = get_user_timezone_from_request(request)
+            user_tz = get_user_timezone_from_request(
+                request,
+                location_id=getattr(instance, "org_location_id", None)
+                or request.query_params.get("location")
+                or request.query_params.get("location_id"),
+            )
             if instance.checkin_time:
                 data['checkin_time'] = to_user_timezone(instance.checkin_time, user_tz).isoformat()
             if instance.checkout_time:
@@ -351,6 +421,10 @@ class AttendanceCheckinDashboardV4Serializer(serializers.ModelSerializer):
     shift_date = serializers.DateField(read_only=True)
     checkin_image = serializers.SerializerMethodField()
     checkout_image = serializers.SerializerMethodField()
+    is_regularised = serializers.SerializerMethodField()
+    edited_by_name = serializers.SerializerMethodField()
+    created_by_name = serializers.SerializerMethodField()
+    modified_by_name = serializers.SerializerMethodField()
 
     class Meta:
         model = AttendanceCheckin
@@ -384,7 +458,38 @@ class AttendanceCheckinDashboardV4Serializer(serializers.ModelSerializer):
             "shift_date",
             "checkin_image",
             "checkout_image",
+            "is_regularised",
+            "edit_reason",
+            "edited_by",
+            "edited_by_name",
+            "edited_on",
+            "created_by",
+            "created_by_name",
+            "modified_by",
+            "modified_by_name",
         ]
+
+    def _safe_user_name(self, obj, fk_attr):
+        if not getattr(obj, f"{fk_attr}_id", None):
+            return None
+        user_obj = getattr(obj, fk_attr, None)
+        return getattr(user_obj, "name", None) if user_obj else None
+
+    def get_is_regularised(self, obj):
+        return bool(
+            getattr(obj, "is_regularised", False)
+            or getattr(obj, "edited_by_id", None)
+            or getattr(obj, "edited_on", None)
+        )
+
+    def get_edited_by_name(self, obj):
+        return self._safe_user_name(obj, "edited_by")
+
+    def get_created_by_name(self, obj):
+        return self._safe_user_name(obj, "created_by")
+
+    def get_modified_by_name(self, obj):
+        return self._safe_user_name(obj, "modified_by")
 
     def get_shift_time(self, obj):
         return f"{obj.shift.start_time}–{obj.shift.end_time}"
@@ -419,7 +524,12 @@ class AttendanceCheckinDashboardV4Serializer(serializers.ModelSerializer):
         if not request:
             return []
         
-        user_tz = get_user_timezone_from_request(request)
+        user_tz = get_user_timezone_from_request(
+            request,
+            location_id=getattr(obj, "org_location_id", None)
+            or request.query_params.get("location")
+            or request.query_params.get("location_id"),
+        )
         source_dt = obj.checkin_time or obj.created_on
         if not source_dt:
             return []
@@ -468,7 +578,7 @@ class AttendanceCheckinDashboardV4Serializer(serializers.ModelSerializer):
                 org_location=obj.org_location,
                 timestamp__gte=search_start_utc,
                 timestamp__lt=search_end_utc,
-            ).order_by("timestamp")
+            ).select_related("edited_by").order_by("timestamp")
 
         return _build_log_pairs(logs, user_tz)
 
@@ -476,7 +586,12 @@ class AttendanceCheckinDashboardV4Serializer(serializers.ModelSerializer):
         data = super().to_representation(instance)
         request = self.context.get('request')
         if request:
-            user_tz = get_user_timezone_from_request(request)
+            user_tz = get_user_timezone_from_request(
+                request,
+                location_id=getattr(instance, "org_location_id", None)
+                or request.query_params.get("location")
+                or request.query_params.get("location_id"),
+            )
             if instance.checkin_time:
                 data['checkin_time'] = to_user_timezone(instance.checkin_time, user_tz).isoformat()
             if instance.checkout_time:
@@ -485,6 +600,8 @@ class AttendanceCheckinDashboardV4Serializer(serializers.ModelSerializer):
                 data['last_checkin_time'] = to_user_timezone(instance.last_checkin_time, user_tz).isoformat()
             if instance.last_checkout_time:
                 data['last_checkout_time'] = to_user_timezone(instance.last_checkout_time, user_tz).isoformat()
+            if getattr(instance, 'edited_on', None):
+                data['edited_on'] = to_user_timezone(instance.edited_on, user_tz).isoformat()
         return data
 
 

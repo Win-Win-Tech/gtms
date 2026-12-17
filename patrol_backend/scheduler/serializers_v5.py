@@ -11,6 +11,24 @@ class AssignmentSerializerV5(AssignmentSerializer):
     date = serializers.DateField(write_only=True, required=False, allow_null=True)
     posted_site_id = serializers.SerializerMethodField()
     posted_site_name = serializers.SerializerMethodField()
+    created_by_name = serializers.SerializerMethodField()
+    modified_by_name = serializers.SerializerMethodField()
+    edited_by_name = serializers.SerializerMethodField()
+
+    @staticmethod
+    def _user_display_name(user):
+        if not user:
+            return None
+        return (getattr(user, "name", None) or "").strip() or getattr(user, "email", None)
+
+    def get_created_by_name(self, obj):
+        return self._user_display_name(getattr(obj, "created_by", None) if getattr(obj, "created_by_id", None) else None)
+
+    def get_modified_by_name(self, obj):
+        return self._user_display_name(getattr(obj, "modified_by", None) if getattr(obj, "modified_by_id", None) else None)
+
+    def get_edited_by_name(self, obj):
+        return self._user_display_name(getattr(obj, "edited_by", None) if getattr(obj, "edited_by_id", None) else None)
 
     def get_posted_site_id(self, obj):
         site_id, _ = self._posted(obj)

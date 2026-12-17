@@ -14,7 +14,11 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from audit.context import audit_print
-from authapp.permission_catalog import require_any_detailed_permission, require_detailed_permission
+from authapp.permission_catalog import (
+    get_allowed_columns,
+    require_any_detailed_permission,
+    require_detailed_permission,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -327,6 +331,15 @@ class AttendanceCheckinV4ExportViewV5(AttendanceCheckinV4ExportView):
 
         params = request.query_params
         try:
+            allowed_columns = get_allowed_columns(
+                request.user,
+                "Dashboard",
+                tab="attendance_report",
+                nested_tab="attendance_report",
+                report_key="attendance_report",
+            )
+            if allowed_columns is not None:
+                allowed_columns = set(allowed_columns) - {"media"}
             result = generate_attendance_v4_excel_report_internal(
                 date_filter=params.get("date_filter", "today"),
                 start_date=params.get("start_date"),
@@ -341,6 +354,7 @@ class AttendanceCheckinV4ExportViewV5(AttendanceCheckinV4ExportView):
                 role=params.get("role"),
                 site_id=scope.get("site_id"),
                 site_scope_extra_q=scope.get("site_scope_extra_q"),
+                allowed_columns=allowed_columns,
             )
             with open(result["file_path"], "rb") as f:
                 content = f.read()
@@ -383,6 +397,15 @@ class AttendanceCheckinV4PdfExportViewV5(AttendanceCheckinV4PdfExportView):
 
         params = request.query_params
         try:
+            allowed_columns = get_allowed_columns(
+                request.user,
+                "Dashboard",
+                tab="attendance_report",
+                nested_tab="attendance_report",
+                report_key="attendance_report",
+            )
+            if allowed_columns is not None:
+                allowed_columns = set(allowed_columns) - {"media"}
             result = generate_attendance_v4_pdf_report_internal(
                 date_filter=params.get("date_filter", "today"),
                 start_date=params.get("start_date"),
@@ -397,6 +420,7 @@ class AttendanceCheckinV4PdfExportViewV5(AttendanceCheckinV4PdfExportView):
                 role=params.get("role"),
                 site_id=scope.get("site_id"),
                 site_scope_extra_q=scope.get("site_scope_extra_q"),
+                allowed_columns=allowed_columns,
             )
             content = result.get("pdf_bytes")
             if not content:
@@ -1122,6 +1146,10 @@ class AttendanceCheckinViewSetV5(viewsets.GenericViewSet):
                         status=status.HTTP_400_BAD_REQUEST,
                     )
 
+                if not attendance.created_by_id:
+                    attendance.created_by = user
+                attendance.modified_by = user
+
                 log = CheckInLog.objects.create(
                     guard=user,
                     assignment=assignment,
@@ -1131,6 +1159,8 @@ class AttendanceCheckinViewSetV5(viewsets.GenericViewSet):
                     latitude=lat,
                     longitude=lon,
                     site=matched_site,
+                    created_by=user,
+                    modified_by=user,
                 )
                 if raw_bytes is not None:
                     log.image.save(img_name, ContentFile(raw_bytes), save=True)
@@ -1373,6 +1403,10 @@ class AttendanceCheckinViewSetV5(viewsets.GenericViewSet):
                 img_name = getattr(image_file, "name", img_name) or img_name
 
             _t_db = _time.perf_counter()
+            if not attendance.created_by_id:
+                attendance.created_by = user
+            attendance.modified_by = user
+
             log = CheckInLog.objects.create(
                 guard=user,
                 assignment=assignment,
@@ -1382,6 +1416,8 @@ class AttendanceCheckinViewSetV5(viewsets.GenericViewSet):
                 latitude=lat,
                 longitude=lon,
                 site=matched_site,
+                created_by=user,
+                modified_by=user,
             )
             if raw_bytes is not None:
                 log.image.save(img_name, ContentFile(raw_bytes), save=True)
@@ -1651,5 +1687,205 @@ class AttendanceCheckinViewSetV5(viewsets.GenericViewSet):
                     ).order_by("-shift_date").first()
                     assert_attendance_checkin_in_scope(request, attendance)
             return self._live().delete_punch_v3(request)
+        except (ValidationError, PermissionDenied) as exc:
+            return _v5_error(exc)
+
+    @action(detail=False, methods=["get"], url_path="edit-reason-history")
+    def edit_reason_history(self, request):
+        """Return chronological edit-reason history in the target organisation's timezone."""
+        from datetime import datetime as _dt
+        from django.db.models import Q
+        from django.utils.dateparse import parse_date
+        from authapp.models import User as AuthUser
+        from dashboard.models import AttendanceCheckin, AttendanceWeekOff, EditReasonHistory
+        from dashboard.regularisation import ACTION_LABELS
+        from scheduler.models import Assignment
+
+        try:
+            entity_type = (request.query_params.get("entity_type") or "").strip().lower()
+            target_id = (
+                request.query_params.get("target_id")
+                or request.query_params.get("attendance_id")
+                or ""
+            ).strip()
+            guard_id = (request.query_params.get("guard_id") or request.query_params.get("user_id") or "").strip()
+            target_date_str = (request.query_params.get("target_date") or request.query_params.get("date") or "").strip()
+            location_param = (
+                request.query_params.get("location_id")
+                or request.query_params.get("location")
+                or ""
+            ).strip() or None
+
+            if not entity_type and request.query_params.get("attendance_id"):
+                entity_type = "attendance"
+
+            if not target_id and not (guard_id and target_date_str):
+                return Response(
+                    {"error": "target_id or guard_id+target_date is required"},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            resolved_org_id = location_param
+            live_obj = None
+            target_date_obj = parse_date(target_date_str) if target_date_str else None
+
+            if entity_type == "attendance" and target_id:
+                live_obj = (
+                    AttendanceCheckin.objects.select_related(
+                        "guard", "org_location", "site", "edited_by", "modified_by"
+                    )
+                    .filter(id=target_id)
+                    .first()
+                )
+                if live_obj:
+                    assert_attendance_checkin_in_scope(request, live_obj)
+                    resolved_org_id = resolved_org_id or getattr(live_obj, "org_location_id", None)
+                    guard_id = guard_id or str(live_obj.guard_id)
+                    target_date_obj = target_date_obj or live_obj.shift_date
+            elif entity_type == "assignment" and target_id:
+                live_obj = (
+                    Assignment.objects.select_related("shift", "guard", "location", "edited_by", "modified_by")
+                    .filter(id=target_id)
+                    .first()
+                )
+                if live_obj:
+                    resolved_org_id = (
+                        resolved_org_id
+                        or getattr(live_obj, "location_id", None)
+                        or getattr(getattr(live_obj, "shift", None), "location_id", None)
+                        or getattr(getattr(live_obj, "guard", None), "location_id", None)
+                    )
+            elif entity_type == "user" and target_id:
+                live_obj = (
+                    AuthUser.objects.select_related("edited_by", "modified_by")
+                    .filter(id=target_id)
+                    .first()
+                )
+                if live_obj:
+                    resolved_org_id = resolved_org_id or getattr(live_obj, "location_id", None)
+            elif entity_type == "weekoff" and target_id:
+                live_obj = (
+                    AttendanceWeekOff.objects.select_related("edited_by", "modified_by")
+                    .filter(id=target_id)
+                    .first()
+                )
+                if live_obj:
+                    resolved_org_id = resolved_org_id or getattr(live_obj, "location_id", None)
+                    guard_id = guard_id or str(live_obj.user_id)
+                    target_date_obj = target_date_obj or live_obj.weekoff_date
+
+            # Scope validation when caller isn't Super Admin / unscoped
+            caller_loc_id = resolve_dashboard_location_id(request)
+            if not getattr(request.user, "is_superuser", False) and caller_loc_id:
+                if resolved_org_id and str(resolved_org_id) != str(caller_loc_id):
+                    raise PermissionDenied("You do not have permission to view history for this organisation.")
+                resolved_org_id = str(resolved_org_id or caller_loc_id)
+            elif not resolved_org_id:
+                resolved_org_id = caller_loc_id
+
+            q = Q()
+            if target_id:
+                if entity_type == "attendance":
+                    q |= Q(entity_type="attendance", target_id=target_id) | Q(attendance_checkin_id=target_id)
+                elif entity_type == "assignment":
+                    q |= Q(entity_type="assignment", target_id=target_id) | Q(assignment_id=target_id)
+                elif entity_type:
+                    q |= Q(entity_type=entity_type, target_id=target_id)
+                else:
+                    q |= Q(target_id=target_id)
+            if guard_id and target_date_obj and entity_type in ("attendance", "weekoff", ""):
+                q |= Q(
+                    target_user_id=guard_id,
+                    target_date=target_date_obj,
+                    entity_type__in=["attendance", "weekoff"],
+                )
+
+            rows = (
+                EditReasonHistory.objects.filter(q)
+                .select_related("performed_by", "org_location")
+                .order_by("-performed_on")[:50]
+            )
+            rows_list = list(rows)
+            if not resolved_org_id and rows_list:
+                resolved_org_id = rows_list[0].org_location_id
+
+            org_tz = get_user_timezone_from_request(request, location_id=resolved_org_id)
+            tz_name = getattr(org_tz, "zone", None) or str(org_tz)
+
+            def _fmt(dt):
+                if not dt:
+                    return None, None, None
+                local_dt = to_user_timezone(dt, org_tz)
+                return (
+                    local_dt.isoformat(),
+                    local_dt.strftime("%d/%m/%Y %H:%M:%S"),
+                    local_dt.strftime("%d/%m/%Y %H:%M"),
+                )
+
+            history = []
+            for row in rows_list:
+                row_tz = (
+                    get_user_timezone_from_request(request, location_id=row.org_location_id)
+                    if row.org_location_id
+                    else org_tz
+                )
+                local_dt = to_user_timezone(row.performed_on, row_tz) if row.performed_on else None
+                actor_name = None
+                if row.performed_by_id and row.performed_by:
+                    actor_name = (
+                        getattr(row.performed_by, "name", None)
+                        or getattr(row.performed_by, "email", None)
+                    )
+                history.append({
+                    "id": str(row.id),
+                    "entity_type": row.entity_type,
+                    "target_id": row.target_id,
+                    "action": row.action,
+                    "action_label": ACTION_LABELS.get(row.action, row.action.replace("_", " ").title()),
+                    "reason": row.reason,
+                    "target_date": row.target_date.isoformat() if row.target_date else None,
+                    "performed_by": str(row.performed_by_id) if row.performed_by_id else None,
+                    "performed_by_name": actor_name,
+                    "performed_on": local_dt.isoformat() if local_dt else None,
+                    "performed_on_display": local_dt.strftime("%d/%m/%Y %H:%M:%S") if local_dt else None,
+                    "performed_on_short": local_dt.strftime("%d/%m/%Y %H:%M") if local_dt else None,
+                    "timezone": getattr(row_tz, "zone", None) or str(row_tz),
+                })
+
+            if not history and live_obj is not None:
+                fallback_reason = getattr(live_obj, "edit_reason", None) or ""
+                fallback_actor = getattr(live_obj, "edited_by", None) or getattr(live_obj, "modified_by", None)
+                fallback_dt = getattr(live_obj, "edited_on", None)
+                if fallback_reason or fallback_actor or fallback_dt:
+                    iso_s, disp_s, short_s = _fmt(fallback_dt)
+                    history.append({
+                        "id": f"legacy-{target_id}",
+                        "entity_type": entity_type or "record",
+                        "target_id": str(target_id),
+                        "action": "regularised",
+                        "action_label": "Regularised",
+                        "reason": fallback_reason,
+                        "target_date": target_date_obj.isoformat() if target_date_obj else None,
+                        "performed_by": str(fallback_actor.id) if fallback_actor else None,
+                        "performed_by_name": (
+                            getattr(fallback_actor, "name", None)
+                            or getattr(fallback_actor, "email", None)
+                            if fallback_actor
+                            else None
+                        ),
+                        "performed_on": iso_s,
+                        "performed_on_display": disp_s,
+                        "performed_on_short": short_s,
+                        "timezone": tz_name,
+                        "is_fallback": True,
+                    })
+
+            return Response({
+                "entity_type": entity_type,
+                "target_id": target_id,
+                "timezone": tz_name,
+                "count": len(history),
+                "results": history,
+            })
         except (ValidationError, PermissionDenied) as exc:
             return _v5_error(exc)

@@ -146,7 +146,7 @@ def gather_attendance_v4_export_context(
         apply_status_filter_fn = _apply_attendance_v3_status_filter
 
     queryset = AttendanceCheckin.objects.select_related(
-        "guard__vendor", "shift", "org_location", "site", "assignment"
+        "guard__vendor", "shift", "org_location", "site", "assignment", "edited_by"
     ).exclude(guard__role__iexact="admin")
 
     if request:
@@ -289,6 +289,16 @@ def gather_attendance_v4_export_context(
         sched_out = obj.shift.end_time.strftime("%H:%M") if obj.shift else ""
 
         vendor_str = getattr(getattr(obj.guard, "vendor", None), "name", None) or "—"
+        is_reg = bool(
+            getattr(obj, "is_regularised", False)
+            or getattr(obj, "edited_by_id", None)
+            or getattr(obj, "edited_on", None)
+        )
+        edited_by_name = (
+            getattr(getattr(obj, "edited_by", None), "name", None)
+            if getattr(obj, "edited_by_id", None)
+            else None
+        )
         detail_rows.append(
             {
                 "guard_id": obj.guard_id,
@@ -310,6 +320,9 @@ def gather_attendance_v4_export_context(
                     obj.pa_status, live_state, has_checkin, has_checkout
                 ),
                 "pa_status": obj.pa_status,
+                "live_state": live_state,
+                "checkin_count": int(obj.checkin_count or 0),
+                "checkout_count": int(obj.checkout_count or 0),
                 "punch_records": _build_punch_records(
                     matched_logs,
                     user_tz,
@@ -317,6 +330,9 @@ def gather_attendance_v4_export_context(
                 ),
                 "location_name": obj.org_location.name if obj.org_location else "",
                 "site_name": obj.site.name if obj.site else "",
+                "is_regularised": is_reg,
+                "edit_reason": getattr(obj, "edit_reason", None) or "",
+                "edited_by_name": edited_by_name,
             }
         )
 
@@ -434,9 +450,15 @@ def gather_attendance_v4_export_context(
                             "tot_dur": "00:00",
                             "status": "Absent",
                             "pa_status": "A",
+                            "live_state": "Checked Out",
+                            "checkin_count": 0,
+                            "checkout_count": 0,
                             "punch_records": "",
                             "location_name": loc_name,
                             "site_name": "",
+                            "is_regularised": False,
+                            "edit_reason": "",
+                            "edited_by_name": None,
                         }
                     )
                     existing_keys.add(key)

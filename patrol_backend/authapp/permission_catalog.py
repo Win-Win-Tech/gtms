@@ -10,6 +10,35 @@ def _act(key, label, kind):
     return {"key": key, "label": label, "kind": kind}
 
 
+def _col(key, label):
+    return {"key": key, "label": label}
+
+
+ATTENDANCE_REPORT_COLUMNS = [
+    _col("date", "Attendance Date"),
+    _col("location", "Location"),
+    _col("site", "Site"),
+    _col("name", "Name"),
+    _col("emp_code", "Employee ID"),
+    _col("designation", "Designation"),
+    _col("vendor", "Vendor"),
+    _col("shift", "Shift"),
+    _col("checkin_time", "Check-in Time"),
+    _col("checkout_time", "Check-out Time"),
+    _col("count", "Punch Count"),
+    _col("duration", "Total Duty Hours"),
+    _col("status", "Status"),
+    _col("live_state", "Live State"),
+    _col("media", "Media"),
+    _col("sessions", "Sessions / Punch Records (Excel/PDF)"),
+    _col("regularised", "Regularised & Reason"),
+]
+
+REPORT_COLUMN_CATALOG = {
+    "attendance_report": ATTENDANCE_REPORT_COLUMNS,
+}
+
+
 def _tab(key, label, *, actions=None, tabs=None):
     node = {"key": key, "label": label}
     if tabs:
@@ -825,6 +854,7 @@ def _apply_flag_pruning_to_tab(tab_def, tab_node, *, clear_edit, clear_create, a
     if not isinstance(tab_node, dict):
         return tab_node
     out = dict(tab_node)
+    out.pop("columns", None)
     if admin_tab is not None and not admin_tab.get("visible", True):
         out["visible"] = False
     if tab_def.get("tabs") and isinstance(out.get("tabs"), dict):
@@ -996,4 +1026,44 @@ def require_any_detailed_permission(request, checks):
         if has_detailed_permission(user, page, tab=tab, nested_tab=nested_tab, action=action):
             return
     raise PermissionDenied("You do not have permission to perform this action.")
+
+
+def get_allowed_columns(
+    user,
+    page="Dashboard",
+    tab="attendance_report",
+    nested_tab="attendance_report",
+    report_key="attendance_report",
+):
+    """
+    Return the set of column keys allowed for the user's role on the given report,
+    or None when column filtering is disabled/unconfigured (meaning all default columns).
+    Returns empty set() if user is unauthenticated or report_key is unsupported.
+    """
+    if not user or not getattr(user, "is_authenticated", False):
+        return set()
+    if is_super_admin_user(user) or is_sub_super_admin_role(getattr(user, "role", None)):
+        return None
+
+    col_defs = REPORT_COLUMN_CATALOG.get(report_key)
+    if not col_defs:
+        return set()
+    valid_keys = {c["key"] for c in col_defs}
+
+    from authapp.models import RoleReportColumnConfig
+    from authapp.views import resolve_role_for_user
+
+    role_obj = resolve_role_for_user(user)
+    if not role_obj:
+        return None
+
+    cfg = RoleReportColumnConfig.objects.filter(
+        role=role_obj,
+        report_key=report_key,
+    ).first()
+    if not cfg or not cfg.enabled:
+        return None
+
+    raw_cols = cfg.columns if isinstance(cfg.columns, dict) else {}
+    return {k for k in valid_keys if bool(raw_cols.get(k))}
 

@@ -130,6 +130,15 @@ class User(AbstractBaseUser, PermissionsMixin):
         blank=True,
         related_name='user_modified'
     )
+    edited_by = models.ForeignKey(
+        'self',
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='user_edits'
+    )
+    edited_on = models.DateTimeField(null=True, blank=True)
+    edit_reason = models.TextField(null=True, blank=True)
 
     # Soft delete fields
     is_deleted = models.BooleanField(default=False)
@@ -237,7 +246,7 @@ def propagate_new_global_role(sender, instance, created, **kwargs):
         if (instance.name or "").strip().lower() == "support":
             return
         for loc in Location.objects.filter(is_deleted=False):
-            Role.objects.get_or_create(
+            local_role, _ = Role.objects.get_or_create(
                 name=instance.name,
                 location=loc,
                 defaults={
@@ -249,6 +258,64 @@ def propagate_new_global_role(sender, instance, created, **kwargs):
                     'page_access': instance.page_access or {},
                 }
             )
+            copy_role_report_column_configs(instance, local_role)
+
+
+class RoleReportColumnConfig(models.Model):
+    """Per-role report column visibility configuration (separate from Role.page_access)."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    role = models.ForeignKey(
+        Role,
+        on_delete=models.CASCADE,
+        related_name="report_column_configs",
+    )
+    report_key = models.CharField(max_length=64, default="attendance_report", db_index=True)
+    enabled = models.BooleanField(default=False)
+    columns = models.JSONField(default=dict, blank=True)
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="report_column_configs_created",
+    )
+    modified_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="report_column_configs_modified",
+    )
+    created_on = models.DateTimeField(auto_now_add=True)
+    modified_on = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        unique_together = ("role", "report_key")
+        indexes = [
+            models.Index(fields=["report_key", "enabled"]),
+        ]
+
+    def __str__(self):
+        state = "enabled" if self.enabled else "disabled"
+        return f"{self.role} - {self.report_key} ({state})"
+
+
+def copy_role_report_column_configs(source_role, target_role, *, actor=None):
+    """Idempotently copy RoleReportColumnConfig rows from source_role to target_role."""
+    if not source_role or not target_role or source_role.pk == target_role.pk:
+        return
+    for cfg in RoleReportColumnConfig.objects.filter(role=source_role):
+        RoleReportColumnConfig.objects.get_or_create(
+            role=target_role,
+            report_key=cfg.report_key,
+            defaults={
+                "enabled": bool(cfg.enabled),
+                "columns": dict(cfg.columns or {}),
+                "created_by": actor,
+                "modified_by": actor,
+            },
+        )
 
 
 class AuthLoginSession(models.Model):

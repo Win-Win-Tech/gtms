@@ -1,11 +1,13 @@
 """v5 user APIs — copies of live user views with site assignment. Live URLs unchanged."""
 
 from django.db.models import Q
+from django.utils import timezone
 from rest_framework import filters, permissions, status
 from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from dashboard.regularisation import record_edit_reason, require_reason
 from patrol_backend.utils.response import api_response
 
 from .models import User
@@ -30,6 +32,10 @@ from .views import (
 
 class UserCreateViewV5(UserCreateView):
     serializer_class = UserSerializerV5
+
+    def perform_create(self, serializer):
+        actor = self.request.user if getattr(self.request.user, "is_authenticated", False) else None
+        serializer.save(created_by=actor, modified_by=actor)
 
     def create(self, request, *args, **kwargs):
         try:
@@ -60,11 +66,34 @@ class UserCreateViewV5(UserCreateView):
 
 
 class UserDetailViewV5(UserDetailView):
+    queryset = User.objects.filter(is_deleted=False).select_related("created_by", "modified_by", "edited_by")
     serializer_class = UserSerializerV5
 
 
 class UserUpdateViewV5(UserUpdateView):
+    queryset = User.objects.all().select_related("created_by", "modified_by", "edited_by")
     serializer_class = UserSerializerV5
+
+    def perform_update(self, serializer):
+        reason = require_reason(self.request.data)
+        actor = self.request.user if getattr(self.request.user, "is_authenticated", False) else None
+        now_ts = timezone.now()
+        updated_user = serializer.save(
+            modified_by=actor,
+            edited_by=actor,
+            edited_on=now_ts,
+            edit_reason=reason,
+        )
+        record_edit_reason(
+            entity_type="user",
+            target_id=updated_user.id,
+            action="edit_user",
+            reason=reason,
+            performed_by=actor,
+            performed_on=now_ts,
+            target_user=updated_user,
+            org_location_id=getattr(updated_user, "location_id", None),
+        )
 
     def update(self, request, *args, **kwargs):
         try:
@@ -75,6 +104,7 @@ class UserUpdateViewV5(UserUpdateView):
                 or request.data.get("remove_face_photo")
             ):
                 require_detailed_permission(request, "Users", tab="user_list", action="face_photo")
+            require_reason(request.data)
             partial = kwargs.pop("partial", False)
             instance = self.get_object()
             serializer = self.get_serializer(instance, data=request.data, partial=partial)
@@ -112,7 +142,12 @@ class UserListViewV5(UserListView):
     search_fields = ["name", "email", "employee_code"]
 
     def get_queryset(self):
-        queryset = super().get_queryset().prefetch_related("user_sites__site")
+        queryset = (
+            super()
+            .get_queryset()
+            .select_related("created_by", "modified_by", "edited_by", "location", "vendor")
+            .prefetch_related("user_sites__site")
+        )
         request = self.request
         caller = request.user
         site_id = request.query_params.get("site_id")
@@ -270,6 +305,7 @@ class MySitesViewV5(APIView):
             "last_selected_site_name": ids["last_selected_site_name"],
             "permissions": settings.get("permissions", []),
             "page_access": settings.get("page_access", {}),
+            "report_columns": settings.get("report_columns", {}),
             "is_allow_webapp": settings.get("is_allow_webapp", False),
             "is_allow_edit": settings.get("is_allow_edit", False),
             "is_allow_create": settings.get("is_allow_create", False),

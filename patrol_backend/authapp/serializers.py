@@ -3,10 +3,16 @@ import uuid
 
 from rest_framework import serializers
 from .models import User, Role
-from .permission_catalog import is_super_admin_user, normalize_and_validate_page_access
+from .permission_catalog import (
+    ATTENDANCE_REPORT_COLUMNS,
+    is_super_admin_user,
+    normalize_and_validate_page_access,
+)
 from scheduler.serializers import LocationSerializer as SchedulerLocationSerializer
 
 logger = logging.getLogger(__name__)
+
+_ATTENDANCE_REPORT_COLUMN_KEYS = {col["key"] for col in ATTENDANCE_REPORT_COLUMNS}
 
 # Multipart / UI may send these instead of a real org UUID (global scope).
 _LOCATION_ID_EMPTY = frozenset({"", "null", "none"})
@@ -25,14 +31,29 @@ def _is_support_role(role_name):
 
 class RoleSerializer(serializers.ModelSerializer):
     page_access = serializers.JSONField(required=False, default=dict)
+    attendance_column_config = serializers.SerializerMethodField(read_only=True)
 
     class Meta:
         model = Role
         fields = [
             'id', 'name', 'location', 'is_default', 'is_allow_webapp',
             'is_allow_edit', 'is_allow_create', 'pages', 'page_access',
+            'attendance_column_config',
         ]
         read_only_fields = ['id', 'location', 'is_default']
+
+    def get_attendance_column_config(self, obj):
+        configs = list(obj.report_column_configs.all())
+        cfg = next((c for c in configs if c.report_key == "attendance_report"), None)
+        if not cfg:
+            return {"enabled": False, "columns": {}, "selected_count": 0}
+        cols = dict(cfg.columns or {}) if isinstance(cfg.columns, dict) else {}
+        selected_count = sum(1 for k in _ATTENDANCE_REPORT_COLUMN_KEYS if bool(cols.get(k)))
+        return {
+            "enabled": bool(cfg.enabled),
+            "columns": cols,
+            "selected_count": selected_count,
+        }
 
     def validate(self, attrs):
         attrs = super().validate(attrs)
@@ -97,6 +118,7 @@ class UserSerializer(serializers.ModelSerializer):
     timezone = serializers.CharField(required=False, allow_blank=True, allow_null=True)
     face_photo = serializers.ImageField(required=False, allow_null=True)
     remove_face_photo = serializers.BooleanField(write_only=True, required=False, default=False)
+    reason = serializers.CharField(write_only=True, required=False, allow_blank=True, allow_null=True)
 
     class Meta:
         model = User
@@ -104,7 +126,7 @@ class UserSerializer(serializers.ModelSerializer):
                   'modified_on', 'name', 'phone_no', 'location', 'locationId',
                   'vendor', 'vendor_id',
                   'aadhar_no', 'timezone', 'employee_code',
-                  'face_photo', 'remove_face_photo']
+                  'face_photo', 'remove_face_photo', 'reason']
         read_only_fields = ['id', 'is_active', 'created_on', 'modified_on']
 
     def get_vendor(self, obj):
@@ -189,6 +211,7 @@ class UserSerializer(serializers.ModelSerializer):
         password = validated_data.pop('password', None)
         timezone = validated_data.pop('timezone', None)
         validated_data.pop('remove_face_photo', None)
+        validated_data.pop('reason', None)
 
         role = _normalize_role_name(validated_data.get("role"))
         user = User(**validated_data)
@@ -233,6 +256,7 @@ class UserSerializer(serializers.ModelSerializer):
         password = validated_data.pop('password', None)
         timezone = validated_data.pop('timezone', None)
         remove_face_photo = validated_data.pop('remove_face_photo', False)
+        validated_data.pop('reason', None)
 
         for attr, value in validated_data.items():
             setattr(instance, attr, value)

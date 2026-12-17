@@ -60,6 +60,7 @@ from patrol_backend.utils.timezone_utils import (
 )
 
 from .models import AttendanceCheckin, AttendanceWeekOff, CheckInLog
+from .regularisation import record_edit_reason, require_reason
 from .serializers import (
     AttendanceBoundaryEditSerializer,
     AttendanceCheckinDashboardSerializer,
@@ -3116,6 +3117,8 @@ class AttendanceCheckinViewSet(viewsets.ModelViewSet):
                 status=status.HTTP_403_FORBIDDEN,
             )
 
+        reason = require_reason(request.data)
+
         guard_id = request.data.get("guard_id")
         attendance_id = request.data.get("attendance_id")
         attendance = None
@@ -3278,30 +3281,63 @@ class AttendanceCheckinViewSet(viewsets.ModelViewSet):
             img_name = getattr(image_file, "name", img_name) or img_name
             raw_bytes = image_file.read()
 
-        log = CheckInLog.objects.create(
-            guard=guard,
-            assignment=assignment,
-            shift=shift,
-            org_location=org_location,
-            type="checkout",
-            latitude=lat,
-            longitude=lon,
-        )
-        # Force log timestamp to selected manual/auto checkout time.
-        CheckInLog.objects.filter(id=log.id).update(timestamp=selected_checkout_utc)
+        now_ts = timezone.now()
 
-        if raw_bytes is not None:
-            log.image.save(img_name, ContentFile(raw_bytes), save=True)
+        with transaction.atomic():
+            log = CheckInLog.objects.create(
+                guard=guard,
+                assignment=assignment,
+                shift=shift,
+                org_location=org_location,
+                type="checkout",
+                latitude=lat,
+                longitude=lon,
+                site=attendance.site,
+                created_by=actor,
+                modified_by=actor,
+                edited_by=actor,
+                edited_on=now_ts,
+                edit_reason=reason,
+                is_regularised=True,
+                original_timestamp=selected_checkout_utc,
+            )
+            # Force log timestamp to selected manual/auto checkout time.
+            CheckInLog.objects.filter(id=log.id).update(timestamp=selected_checkout_utc)
 
-        attendance.checkout_time = selected_checkout_utc
-        attendance.shift_date = shift_start_date
-        if raw_bytes is not None:
-            attendance.checkout_image.save(img_name, ContentFile(raw_bytes), save=False)
-        attendance.save()
+            if raw_bytes is not None:
+                log.image.save(img_name, ContentFile(raw_bytes), save=True)
 
-        _attendance_v3_refresh_saved_fields(
-            attendance, guard, assignment, shift, org_location, search_start_utc, search_end_utc
-        )
+            if not attendance.created_by_id:
+                attendance.created_by = actor
+            attendance.modified_by = actor
+            attendance.edited_by = actor
+            attendance.edited_on = now_ts
+            attendance.edit_reason = reason
+            attendance.is_regularised = True
+            attendance.checkout_time = selected_checkout_utc
+            attendance.shift_date = shift_start_date
+            if raw_bytes is not None:
+                attendance.checkout_image.save(img_name, ContentFile(raw_bytes), save=False)
+            attendance.save()
+
+            _attendance_v3_refresh_saved_fields(
+                attendance, guard, assignment, shift, org_location, search_start_utc, search_end_utc
+            )
+            attendance.refresh_from_db()
+            record_edit_reason(
+                entity_type="attendance",
+                target_id=attendance.id,
+                attendance_checkin=attendance,
+                assignment_id=getattr(assignment, "id", None),
+                target_user=guard,
+                org_location=org_location,
+                site=getattr(attendance, "site", None),
+                action="force_checkout",
+                target_date=shift_start_date,
+                reason=reason,
+                performed_by=actor,
+                performed_on=now_ts,
+            )
 
         from livetracking.checkout_hooks import on_attendance_checkout
 
@@ -3313,6 +3349,9 @@ class AttendanceCheckinViewSet(viewsets.ModelViewSet):
             "checked_out_by": str(actor.id),
             "checked_out_by_role": actor_role,
             "auto_checkout_time_used": not manual_time_provided,
+            "is_regularised": bool(attendance.is_regularised),
+            "edit_reason": attendance.edit_reason,
+            "edited_by_name": getattr(actor, "name", None),
         })
         return Response(response_data, status=status.HTTP_200_OK)
 
@@ -3415,11 +3454,34 @@ class AttendanceCheckinViewSet(viewsets.ModelViewSet):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
+        reason = data["reason"].strip()
+        now_ts = timezone.now()
+
         with transaction.atomic():
             if new_first_checkin_utc:
-                CheckInLog.objects.filter(id=first_checkin_log.id).update(timestamp=new_first_checkin_utc)
+                first_update = {
+                    "timestamp": new_first_checkin_utc,
+                    "modified_by": actor,
+                    "edited_by": actor,
+                    "edited_on": now_ts,
+                    "edit_reason": reason,
+                    "is_regularised": True,
+                }
+                if first_checkin_log.original_timestamp is None:
+                    first_update["original_timestamp"] = first_checkin_log.timestamp
+                CheckInLog.objects.filter(id=first_checkin_log.id).update(**first_update)
             if new_last_checkout_utc:
-                CheckInLog.objects.filter(id=last_checkout_log.id).update(timestamp=new_last_checkout_utc)
+                last_update = {
+                    "timestamp": new_last_checkout_utc,
+                    "modified_by": actor,
+                    "edited_by": actor,
+                    "edited_on": now_ts,
+                    "edit_reason": reason,
+                    "is_regularised": True,
+                }
+                if last_checkout_log.original_timestamp is None:
+                    last_update["original_timestamp"] = last_checkout_log.timestamp
+                CheckInLog.objects.filter(id=last_checkout_log.id).update(**last_update)
 
             refreshed_first = CheckInLog.objects.filter(
                 guard=guard,
@@ -3443,21 +3505,42 @@ class AttendanceCheckinViewSet(viewsets.ModelViewSet):
             attendance.checkin_time = refreshed_first.timestamp if refreshed_first else attendance.checkin_time
             attendance.checkout_time = refreshed_last.timestamp if refreshed_last else attendance.checkout_time
             attendance.shift_date = shift_start_date
+            if not attendance.created_by_id:
+                attendance.created_by = actor
+            attendance.modified_by = actor
             attendance.edited_by = actor
-            attendance.edited_on = timezone.now()
-            attendance.edit_reason = data["reason"]
+            attendance.edited_on = now_ts
+            attendance.edit_reason = reason
+            attendance.is_regularised = True
             attendance.save()
 
             _attendance_v3_refresh_saved_fields(
                 attendance, guard, assignment, shift, org_location, search_start_utc, search_end_utc
+            )
+            attendance.refresh_from_db()
+            record_edit_reason(
+                entity_type="attendance",
+                target_id=attendance.id,
+                attendance_checkin=attendance,
+                assignment_id=getattr(assignment, "id", None),
+                target_user=guard,
+                org_location=org_location,
+                site=getattr(attendance, "site", None),
+                action="edit_boundary",
+                target_date=shift_start_date,
+                reason=reason,
+                performed_by=actor,
+                performed_on=now_ts,
             )
 
         response_data = AttendanceCheckinDashboardV3Serializer(attendance, context={"request": request}).data
         response_data.update({
             "edited": True,
             "edited_by": str(actor.id),
+            "edited_by_name": getattr(actor, "name", None),
             "edited_by_role": actor_role,
             "edit_reason": reason,
+            "is_regularised": True,
         })
         return Response(response_data, status=status.HTTP_200_OK)
 
@@ -3476,10 +3559,10 @@ class AttendanceCheckinViewSet(viewsets.ModelViewSet):
         attendance_id = data.get("attendance_id")
         punch_type = data.get("type")
         timestamp_str = data.get("timestamp")
-        reason = data.get("reason")
+        reason = require_reason(data)
         site_id = data.get("site_id")
 
-        if not all([attendance_id, punch_type, timestamp_str, reason]):
+        if not all([attendance_id, punch_type, timestamp_str]):
             return Response({"error": "attendance_id, type, timestamp, and reason are required"}, status=status.HTTP_400_BAD_REQUEST)
 
         if punch_type not in ("checkin", "checkout"):
@@ -3558,6 +3641,8 @@ class AttendanceCheckinViewSet(viewsets.ModelViewSet):
                 )
 
         # Save and refresh
+        now_ts = timezone.now()
+
         with transaction.atomic():
             new_log = CheckInLog.objects.create(
                 guard=guard,
@@ -3568,26 +3653,64 @@ class AttendanceCheckinViewSet(viewsets.ModelViewSet):
                 site_id=site_id,
                 latitude=0.0,
                 longitude=0.0,
+                created_by=actor,
+                modified_by=actor,
+                edited_by=actor,
+                edited_on=now_ts,
+                edit_reason=reason,
+                is_regularised=True,
+                original_timestamp=new_punch_utc,
             )
             # Bypass auto_now_add=True by performing a direct SQL update
             CheckInLog.objects.filter(id=new_log.id).update(timestamp=new_punch_utc)
             new_log.refresh_from_db()
 
+            first_active_checkin = CheckInLog.objects.filter(
+                guard=guard,
+                assignment=assignment,
+                shift=shift,
+                org_location=org_location,
+                type="checkin",
+                timestamp__gte=search_start_utc,
+                timestamp__lt=search_end_utc,
+            ).order_by("timestamp").first()
+            attendance.checkin_time = first_active_checkin.timestamp if first_active_checkin else None
+            if not attendance.created_by_id:
+                attendance.created_by = actor
+            attendance.modified_by = actor
             attendance.edited_by = actor
-            attendance.edited_on = timezone.now()
+            attendance.edited_on = now_ts
             attendance.edit_reason = reason
+            attendance.is_regularised = True
             attendance.save()
 
             _attendance_v3_refresh_saved_fields(
                 attendance, guard, assignment, shift, org_location, search_start_utc, search_end_utc
+            )
+            attendance.refresh_from_db()
+            record_edit_reason(
+                entity_type="attendance",
+                target_id=attendance.id,
+                attendance_checkin=attendance,
+                assignment_id=getattr(assignment, "id", None),
+                target_user=guard,
+                org_location=org_location,
+                site_id=getattr(attendance, "site_id", None) or site_id,
+                action="add_punch",
+                target_date=attendance.shift_date,
+                reason=reason,
+                performed_by=actor,
+                performed_on=now_ts,
             )
 
         response_data = AttendanceCheckinDashboardV3Serializer(attendance, context={"request": request}).data
         response_data.update({
             "edited": True,
             "edited_by": str(actor.id),
+            "edited_by_name": getattr(actor, "name", None),
             "edited_by_role": actor_role,
             "edit_reason": reason,
+            "is_regularised": True,
         })
         return Response(response_data, status=status.HTTP_200_OK)
 
@@ -3605,9 +3728,9 @@ class AttendanceCheckinViewSet(viewsets.ModelViewSet):
         data = request.data
         log_id = data.get("log_id")
         timestamp_str = data.get("timestamp")
-        reason = data.get("reason")
+        reason = require_reason(data)
 
-        if not all([log_id, timestamp_str, reason]):
+        if not all([log_id, timestamp_str]):
             return Response({"error": "log_id, timestamp, and reason are required"}, status=status.HTTP_400_BAD_REQUEST)
 
         log = CheckInLog.objects.filter(id=log_id).first()
@@ -3688,23 +3811,67 @@ class AttendanceCheckinViewSet(viewsets.ModelViewSet):
                 )
 
         # Save and refresh
+        now_ts = timezone.now()
+
         with transaction.atomic():
-            CheckInLog.objects.filter(id=log_id).update(timestamp=new_punch_utc)
+            punch_update = {
+                "timestamp": new_punch_utc,
+                "modified_by": actor,
+                "edited_by": actor,
+                "edited_on": now_ts,
+                "edit_reason": reason,
+                "is_regularised": True,
+            }
+            if log.original_timestamp is None:
+                punch_update["original_timestamp"] = log.timestamp
+            CheckInLog.objects.filter(id=log_id).update(**punch_update)
+
+            first_active_checkin = CheckInLog.objects.filter(
+                guard=guard,
+                assignment=assignment,
+                shift=shift,
+                org_location=org_location,
+                type="checkin",
+                timestamp__gte=search_start_utc,
+                timestamp__lt=search_end_utc,
+            ).order_by("timestamp").first()
+            attendance.checkin_time = first_active_checkin.timestamp if first_active_checkin else None
+            if not attendance.created_by_id:
+                attendance.created_by = actor
+            attendance.modified_by = actor
             attendance.edited_by = actor
-            attendance.edited_on = timezone.now()
+            attendance.edited_on = now_ts
             attendance.edit_reason = reason
+            attendance.is_regularised = True
             attendance.save()
 
             _attendance_v3_refresh_saved_fields(
                 attendance, guard, assignment, shift, org_location, search_start_utc, search_end_utc
+            )
+            attendance.refresh_from_db()
+            record_edit_reason(
+                entity_type="attendance",
+                target_id=attendance.id,
+                attendance_checkin=attendance,
+                assignment_id=getattr(assignment, "id", None),
+                target_user=guard,
+                org_location=org_location,
+                site_id=getattr(attendance, "site_id", None),
+                action="edit_punch",
+                target_date=attendance.shift_date,
+                reason=reason,
+                performed_by=actor,
+                performed_on=now_ts,
             )
 
         response_data = AttendanceCheckinDashboardV3Serializer(attendance, context={"request": request}).data
         response_data.update({
             "edited": True,
             "edited_by": str(actor.id),
+            "edited_by_name": getattr(actor, "name", None),
             "edited_by_role": actor_role,
             "edit_reason": reason,
+            "is_regularised": True,
         })
         return Response(response_data, status=status.HTTP_200_OK)
 
@@ -3721,9 +3888,9 @@ class AttendanceCheckinViewSet(viewsets.ModelViewSet):
 
         data = request.data
         log_id = data.get("log_id")
-        reason = data.get("reason")
+        reason = require_reason(data)
 
-        if not all([log_id, reason]):
+        if not log_id:
             return Response({"error": "log_id and reason are required"}, status=status.HTTP_400_BAD_REQUEST)
 
         log = CheckInLog.objects.filter(id=log_id).first()
@@ -3788,23 +3955,66 @@ class AttendanceCheckinViewSet(viewsets.ModelViewSet):
                     )
 
         # Save and refresh
+        now_ts = timezone.now()
+
         with transaction.atomic():
-            CheckInLog.objects.filter(id=log_id).delete()
+            CheckInLog.objects.filter(id=log_id).update(
+                is_deleted=True,
+                deleted_by=actor,
+                deleted_on=now_ts,
+                modified_by=actor,
+                edited_by=actor,
+                edited_on=now_ts,
+                edit_reason=reason,
+                is_regularised=True,
+            )
+
+            first_active_checkin = CheckInLog.objects.filter(
+                guard=guard,
+                assignment=assignment,
+                shift=shift,
+                org_location=org_location,
+                type="checkin",
+                timestamp__gte=search_start_utc,
+                timestamp__lt=search_end_utc,
+            ).order_by("timestamp").first()
+            attendance.checkin_time = first_active_checkin.timestamp if first_active_checkin else None
+            if not attendance.created_by_id:
+                attendance.created_by = actor
+            attendance.modified_by = actor
             attendance.edited_by = actor
-            attendance.edited_on = timezone.now()
+            attendance.edited_on = now_ts
             attendance.edit_reason = reason
+            attendance.is_regularised = True
             attendance.save()
 
             _attendance_v3_refresh_saved_fields(
                 attendance, guard, assignment, shift, org_location, search_start_utc, search_end_utc
+            )
+            attendance.refresh_from_db()
+            record_edit_reason(
+                entity_type="attendance",
+                target_id=attendance.id,
+                attendance_checkin=attendance,
+                assignment_id=getattr(assignment, "id", None),
+                target_user=guard,
+                org_location=org_location,
+                site_id=getattr(attendance, "site_id", None),
+                action="delete_punch",
+                target_date=attendance.shift_date,
+                reason=reason,
+                performed_by=actor,
+                performed_on=now_ts,
             )
 
         response_data = AttendanceCheckinDashboardV3Serializer(attendance, context={"request": request}).data
         response_data.update({
             "deleted": True,
             "edited_by": str(actor.id),
+            "edited_by_name": getattr(actor, "name", None),
             "edited_by_role": actor_role,
             "edit_reason": reason,
+            "is_regularised": True,
         })
         return Response(response_data, status=status.HTTP_200_OK)
 
@@ -4535,12 +4745,27 @@ class AttendanceCheckinViewSet(viewsets.ModelViewSet):
                             caller=actor,
                         )
 
-                    # When bulk-assigning shift/checkin for a weekoff guard, clear that day's weekoff.
-                    AttendanceWeekOff.objects.filter(
+                    now_ts = timezone.now()
+                    existing_wo = AttendanceWeekOff.objects.filter(
                         user_id=guard.id,
                         location_id=scoped_location_id,
                         weekoff_date=target_date,
-                    ).delete()
+                    ).first()
+                    existing_att = AttendanceCheckin.objects.filter(
+                        guard=guard,
+                        assignment=assignment,
+                        shift=shift,
+                        org_location=shift.location,
+                        shift_date=target_date,
+                    ).first()
+
+                    # When bulk-assigning shift/checkin for a weekoff guard, clear that day's weekoff.
+                    if existing_wo:
+                        AttendanceWeekOff.objects.filter(
+                            user_id=guard.id,
+                            location_id=scoped_location_id,
+                            weekoff_date=target_date,
+                        ).delete()
 
                     search_start_utc, search_end_utc, _, _, _ = _attendance_v3_shift_window_utc(
                         target_date, shift, user_tz, location_id=getattr(shift.location, "id", None)
@@ -4571,6 +4796,13 @@ class AttendanceCheckinViewSet(viewsets.ModelViewSet):
                         latitude=latitude,
                         longitude=longitude,
                         site_id=site_id,
+                        created_by=actor,
+                        modified_by=actor,
+                        edited_by=actor,
+                        edited_on=now_ts,
+                        edit_reason=reason,
+                        is_regularised=True,
+                        original_timestamp=checkin_utc,
                     )
                     CheckInLog.objects.filter(id=checkin_log.id).update(timestamp=checkin_utc)
 
@@ -4584,25 +4816,40 @@ class AttendanceCheckinViewSet(viewsets.ModelViewSet):
                             latitude=latitude,
                             longitude=longitude,
                             site_id=site_id,
+                            created_by=actor,
+                            modified_by=actor,
+                            edited_by=actor,
+                            edited_on=now_ts,
+                            edit_reason=reason,
+                            is_regularised=True,
+                            original_timestamp=checkout_utc,
                         )
                         CheckInLog.objects.filter(id=checkout_log.id).update(timestamp=checkout_utc)
 
-                    attendance, _ = AttendanceCheckin.objects.get_or_create(
-                        guard=guard,
-                        assignment=assignment,
-                        shift=shift,
-                        org_location=shift.location,
-                        shift_date=target_date,
-                        defaults={"created_on": timezone.now()},
-                    )
+                    if existing_att:
+                        attendance = existing_att
+                        if not attendance.created_by_id:
+                            attendance.created_by = actor
+                    else:
+                        attendance = AttendanceCheckin(
+                            guard=guard,
+                            assignment=assignment,
+                            shift=shift,
+                            org_location=shift.location,
+                            shift_date=target_date,
+                            created_on=now_ts,
+                            created_by=actor,
+                        )
                     attendance.checkin_time = checkin_utc
                     attendance.checkout_time = checkout_utc
                     attendance.shift_date = target_date
-                    if not attendance.site:
+                    if not attendance.site_id and site_id:
                         attendance.site_id = site_id
+                    attendance.modified_by = actor
                     attendance.edited_by = actor
-                    attendance.edited_on = timezone.now()
+                    attendance.edited_on = now_ts
                     attendance.edit_reason = reason
+                    attendance.is_regularised = True
                     attendance.save()
 
                     _attendance_v3_refresh_saved_fields(
@@ -4613,6 +4860,21 @@ class AttendanceCheckinViewSet(viewsets.ModelViewSet):
                         shift.location,
                         search_start_utc,
                         search_end_utc,
+                    )
+                    attendance.refresh_from_db()
+                    record_edit_reason(
+                        entity_type="attendance",
+                        target_id=attendance.id,
+                        attendance_checkin=attendance,
+                        assignment_id=getattr(assignment, "id", None),
+                        target_user=guard,
+                        org_location=shift.location,
+                        site_id=getattr(attendance, "site_id", None) or site_id,
+                        action="bulk_entry",
+                        target_date=target_date,
+                        reason=reason,
+                        performed_by=actor,
+                        performed_on=now_ts,
                     )
                     success.append({
                         "user_id": str(guard.id),
@@ -4657,7 +4919,7 @@ class AttendanceCheckinViewSet(viewsets.ModelViewSet):
 
         date_str = request.data.get("date")
         user_ids = request.data.get("user_ids")
-        reason = (request.data.get("reason") or "").strip()
+        reason = require_reason(request.data)
         site_id = request.data.get("site_id")
 
         if not date_str:
@@ -4692,17 +4954,51 @@ class AttendanceCheckinViewSet(viewsets.ModelViewSet):
                 })
                 continue
             try:
+                now_ts = timezone.now()
                 with transaction.atomic():
-                    obj, _created = AttendanceWeekOff.objects.update_or_create(
+                    existing_wo = AttendanceWeekOff.objects.filter(
                         user_id=guard.id,
                         location_id=scoped_location_id,
                         weekoff_date=target_date,
-                        defaults={
-                            "mark": "W",
-                            "source": "api",
-                            "upload_batch_id": batch_id,
-                            "created_by": actor,
-                        },
+                    ).first()
+                    if existing_wo:
+                        obj = existing_wo
+                        if not obj.created_by_id:
+                            obj.created_by = actor
+                        obj.mark = "W"
+                        obj.source = "api"
+                        obj.upload_batch_id = batch_id
+                        obj.modified_by = actor
+                        obj.edited_by = actor
+                        obj.edited_on = now_ts
+                        obj.edit_reason = reason
+                        obj.is_regularised = True
+                        obj.save()
+                    else:
+                        obj = AttendanceWeekOff.objects.create(
+                            user_id=guard.id,
+                            location_id=scoped_location_id,
+                            weekoff_date=target_date,
+                            mark="W",
+                            source="api",
+                            upload_batch_id=batch_id,
+                            created_by=actor,
+                            modified_by=actor,
+                            edited_by=actor,
+                            edited_on=now_ts,
+                            edit_reason=reason,
+                            is_regularised=True,
+                        )
+                    record_edit_reason(
+                        entity_type="weekoff",
+                        target_id=obj.id,
+                        target_user=guard,
+                        org_location_id=scoped_location_id,
+                        action="bulk_weekoff",
+                        target_date=target_date,
+                        reason=reason,
+                        performed_by=actor,
+                        performed_on=now_ts,
                     )
                     success.append({
                         "user_id": str(guard.id),
@@ -4883,12 +5179,27 @@ class AttendanceCheckinViewSet(viewsets.ModelViewSet):
             latitude = org_location.latitude
             longitude = org_location.longitude
 
+        now_ts = timezone.now()
         with transaction.atomic():
-            AttendanceWeekOff.objects.filter(
+            existing_wo = AttendanceWeekOff.objects.filter(
                 user_id=guard.id,
                 location_id=scoped_location_id,
                 weekoff_date=target_date,
-            ).delete()
+            ).first()
+            existing_att = AttendanceCheckin.objects.filter(
+                guard=guard,
+                assignment=assignment,
+                shift=shift,
+                org_location=org_location,
+                shift_date=target_date,
+            ).first()
+
+            if existing_wo:
+                AttendanceWeekOff.objects.filter(
+                    user_id=guard.id,
+                    location_id=scoped_location_id,
+                    weekoff_date=target_date,
+                ).delete()
 
             CheckInLog.objects.filter(
                 guard=guard,
@@ -4897,24 +5208,18 @@ class AttendanceCheckinViewSet(viewsets.ModelViewSet):
                 org_location=org_location,
                 timestamp__gte=search_start_utc,
                 timestamp__lt=search_end_utc,
-            ).delete()
+            ).update(
+                is_deleted=True,
+                deleted_by=actor,
+                deleted_on=now_ts,
+                modified_by=actor,
+                edited_by=actor,
+                edited_on=now_ts,
+                edit_reason=reason,
+                is_regularised=True,
+            )
 
-            existing_site_id = AttendanceCheckin.objects.filter(
-                guard=guard,
-                assignment=assignment,
-                shift=shift,
-                org_location=org_location,
-                shift_date=target_date,
-            ).values_list("site_id", flat=True).first()
-
-            AttendanceCheckin.objects.filter(
-                guard=guard,
-                assignment=assignment,
-                shift=shift,
-                org_location=org_location,
-                shift_date=target_date,
-            ).delete()
-
+            existing_site_id = existing_att.site_id if existing_att else None
             final_site_id = existing_site_id if existing_site_id else site_id
 
             checkin_log = CheckInLog.objects.create(
@@ -4926,6 +5231,13 @@ class AttendanceCheckinViewSet(viewsets.ModelViewSet):
                 latitude=latitude,
                 longitude=longitude,
                 site_id=final_site_id,
+                created_by=actor,
+                modified_by=actor,
+                edited_by=actor,
+                edited_on=now_ts,
+                edit_reason=reason,
+                is_regularised=True,
+                original_timestamp=checkin_utc,
             )
             CheckInLog.objects.filter(id=checkin_log.id).update(timestamp=checkin_utc)
 
@@ -4938,25 +5250,41 @@ class AttendanceCheckinViewSet(viewsets.ModelViewSet):
                 latitude=latitude,
                 longitude=longitude,
                 site_id=final_site_id,
+                created_by=actor,
+                modified_by=actor,
+                edited_by=actor,
+                edited_on=now_ts,
+                edit_reason=reason,
+                is_regularised=True,
+                original_timestamp=checkout_utc,
             )
             CheckInLog.objects.filter(id=checkout_log.id).update(timestamp=checkout_utc)
 
-            attendance, _ = AttendanceCheckin.objects.get_or_create(
-                guard=guard,
-                assignment=assignment,
-                shift=shift,
-                org_location=org_location,
-                shift_date=target_date,
-                defaults={"created_on": timezone.now(), "site_id": final_site_id},
-            )
-            if not attendance.site:
+            if existing_att:
+                attendance = existing_att
+                if not attendance.created_by_id:
+                    attendance.created_by = actor
+            else:
+                attendance = AttendanceCheckin(
+                    guard=guard,
+                    assignment=assignment,
+                    shift=shift,
+                    org_location=org_location,
+                    shift_date=target_date,
+                    created_on=now_ts,
+                    created_by=actor,
+                    site_id=final_site_id,
+                )
+            if not attendance.site_id and final_site_id:
                 attendance.site_id = final_site_id
             attendance.checkin_time = checkin_utc
             attendance.checkout_time = checkout_utc
             attendance.shift_date = target_date
+            attendance.modified_by = actor
             attendance.edited_by = actor
-            attendance.edited_on = timezone.now()
+            attendance.edited_on = now_ts
             attendance.edit_reason = reason
+            attendance.is_regularised = True
             attendance.save()
 
             _attendance_v3_refresh_saved_fields(
@@ -4967,6 +5295,21 @@ class AttendanceCheckinViewSet(viewsets.ModelViewSet):
                 org_location,
                 search_start_utc,
                 search_end_utc,
+            )
+            attendance.refresh_from_db()
+            record_edit_reason(
+                entity_type="attendance",
+                target_id=attendance.id,
+                attendance_checkin=attendance,
+                assignment_id=getattr(assignment, "id", None),
+                target_user=guard,
+                org_location=org_location,
+                site_id=getattr(attendance, "site_id", None) or final_site_id,
+                action="monthly_mark_present",
+                target_date=target_date,
+                reason=reason,
+                performed_by=actor,
+                performed_on=now_ts,
             )
 
         attendance.refresh_from_db()
@@ -4985,18 +5328,42 @@ class AttendanceCheckinViewSet(viewsets.ModelViewSet):
 
         actor = request.user
         batch_id = uuid.uuid4()
+        now_ts = timezone.now()
         with transaction.atomic():
-            AttendanceWeekOff.objects.update_or_create(
+            existing_wo = AttendanceWeekOff.objects.filter(
                 user_id=guard.id,
                 location_id=scoped_location_id,
                 weekoff_date=target_date,
-                defaults={
-                    "mark": "W",
-                    "source": "api",
-                    "upload_batch_id": batch_id,
-                    "created_by": actor,
-                },
-            )
+            ).first()
+
+            if existing_wo:
+                wo = existing_wo
+                if not wo.created_by_id:
+                    wo.created_by = actor
+                wo.mark = "W"
+                wo.source = "api"
+                wo.upload_batch_id = batch_id
+                wo.modified_by = actor
+                wo.edited_by = actor
+                wo.edited_on = now_ts
+                wo.edit_reason = reason
+                wo.is_regularised = True
+                wo.save()
+            else:
+                wo = AttendanceWeekOff.objects.create(
+                    user_id=guard.id,
+                    location_id=scoped_location_id,
+                    weekoff_date=target_date,
+                    mark="W",
+                    source="api",
+                    upload_batch_id=batch_id,
+                    created_by=actor,
+                    modified_by=actor,
+                    edited_by=actor,
+                    edited_on=now_ts,
+                    edit_reason=reason,
+                    is_regularised=True,
+                )
 
             assignment = self._monthly_resolve_assignment_for_date(guard, target_date, scoped_location_id)
             if assignment and assignment.shift and assignment.shift.location:
@@ -5015,7 +5382,16 @@ class AttendanceCheckinViewSet(viewsets.ModelViewSet):
                     org_location=org_loc,
                     timestamp__gte=search_start_utc,
                     timestamp__lt=search_end_utc,
-                ).delete()
+                ).update(
+                    is_deleted=True,
+                    deleted_by=actor,
+                    deleted_on=now_ts,
+                    modified_by=actor,
+                    edited_by=actor,
+                    edited_on=now_ts,
+                    edit_reason=reason,
+                    is_regularised=True,
+                )
                 AttendanceCheckin.objects.filter(
                     guard=guard,
                     assignment=assignment,
@@ -5023,6 +5399,18 @@ class AttendanceCheckinViewSet(viewsets.ModelViewSet):
                     org_location=org_loc,
                     shift_date=target_date,
                 ).delete()
+            record_edit_reason(
+                entity_type="weekoff",
+                target_id=wo.id,
+                target_user=guard,
+                org_location_id=scoped_location_id,
+                site_id=getattr(assignment, "site_id", None) if assignment else None,
+                action="monthly_mark_weekoff",
+                target_date=target_date,
+                reason=reason,
+                performed_by=actor,
+                performed_on=now_ts,
+            )
 
         return {"user_id": str(guard.id), "date": str(target_date), "reason": reason}
 
@@ -5032,21 +5420,30 @@ class AttendanceCheckinViewSet(viewsets.ModelViewSet):
         if target_date > user_today:
             raise ValueError("Cannot clear attendance for a future date")
 
+        actor = request.user
+        now_ts = timezone.now()
         with transaction.atomic():
-            AttendanceWeekOff.objects.filter(
+            existing_wo = AttendanceWeekOff.objects.filter(
                 user_id=guard.id,
                 location_id=scoped_location_id,
                 weekoff_date=target_date,
-            ).delete()
-
+            ).first()
             attendance_qs = AttendanceCheckin.objects.filter(
                 guard=guard,
                 org_location_id=scoped_location_id,
                 shift_date=target_date,
-            ).select_related("assignment", "shift", "org_location")
+            ).select_related("assignment", "shift", "org_location", "site")
+            existing_atts = list(attendance_qs)
+
+            if existing_wo:
+                AttendanceWeekOff.objects.filter(
+                    user_id=guard.id,
+                    location_id=scoped_location_id,
+                    weekoff_date=target_date,
+                ).delete()
 
             log_deleted_count = 0
-            for attendance in attendance_qs:
+            for attendance in existing_atts:
                 assignment = getattr(attendance, "assignment", None)
                 shift = getattr(attendance, "shift", None)
                 org_location = getattr(attendance, "org_location", None)
@@ -5058,14 +5455,23 @@ class AttendanceCheckinViewSet(viewsets.ModelViewSet):
                     user_tz,
                     location_id=getattr(org_location, "id", None),
                 )
-                n, _ = CheckInLog.objects.filter(
+                n = CheckInLog.objects.filter(
                     guard=guard,
                     assignment=assignment,
                     shift=shift,
                     org_location=org_location,
                     timestamp__gte=search_start_utc,
                     timestamp__lt=search_end_utc,
-                ).delete()
+                ).update(
+                    is_deleted=True,
+                    deleted_by=actor,
+                    deleted_on=now_ts,
+                    modified_by=actor,
+                    edited_by=actor,
+                    edited_on=now_ts,
+                    edit_reason=reason,
+                    is_regularised=True,
+                )
                 log_deleted_count += n
 
             attendance_deleted_count, _ = attendance_qs.delete()
@@ -5074,13 +5480,38 @@ class AttendanceCheckinViewSet(viewsets.ModelViewSet):
                 day_start_user = datetime.combine(target_date, datetime.min.time())
                 day_start_user = user_tz.localize(day_start_user)
                 day_end_user = day_start_user + timedelta(days=1)
-                n, _ = CheckInLog.objects.filter(
+                fallback_qs = CheckInLog.objects.filter(
                     guard=guard,
                     org_location_id=scoped_location_id,
                     timestamp__gte=day_start_user.astimezone(pytz.UTC),
                     timestamp__lt=day_end_user.astimezone(pytz.UTC),
-                ).delete()
+                )
+                n = fallback_qs.update(
+                    is_deleted=True,
+                    deleted_by=actor,
+                    deleted_on=now_ts,
+                    modified_by=actor,
+                    edited_by=actor,
+                    edited_on=now_ts,
+                    edit_reason=reason,
+                    is_regularised=True,
+                )
                 log_deleted_count += n
+
+            first_att = existing_atts[0] if existing_atts else None
+            record_edit_reason(
+                entity_type="weekoff" if existing_wo and not first_att else "attendance",
+                target_id=getattr(first_att, "id", None) or getattr(existing_wo, "id", None) or guard.id,
+                assignment_id=getattr(first_att, "assignment_id", None),
+                target_user=guard,
+                org_location_id=scoped_location_id,
+                site_id=getattr(first_att, "site_id", None),
+                action="monthly_mark_empty",
+                target_date=target_date,
+                reason=reason,
+                performed_by=actor,
+                performed_on=now_ts,
+            )
 
         return {
             "user_id": str(guard.id),
@@ -6090,7 +6521,16 @@ class AttendanceCheckinListView(generics.ListAPIView):
     serializer_class = AttendanceCheckinDashboardSerializer
 
     def get_queryset(self):
-        queryset = AttendanceCheckin.objects.select_related("guard", "shift", "org_location")
+        queryset = AttendanceCheckin.objects.select_related(
+            "guard",
+            "guard__vendor",
+            "shift",
+            "org_location",
+            "site",
+            "edited_by",
+            "created_by",
+            "modified_by",
+        )
 
         # Get location_id for timezone (for superadmin viewing location-specific reports)
         location_id = self.request.query_params.get("location")
@@ -6171,7 +6611,16 @@ class AttendanceCheckinV3ListView(generics.ListAPIView):
     serializer_class = AttendanceCheckinDashboardV3Serializer
 
     def get_queryset(self):
-        queryset = AttendanceCheckin.objects.select_related("guard", "shift", "org_location")
+        queryset = AttendanceCheckin.objects.select_related(
+            "guard",
+            "guard__vendor",
+            "shift",
+            "org_location",
+            "site",
+            "edited_by",
+            "created_by",
+            "modified_by",
+        )
 
         location_id = self.request.query_params.get("location")
         user_tz = get_user_timezone_from_request(self.request, location_id=location_id)
@@ -6253,7 +6702,16 @@ class AttendanceCheckinV4ListView(generics.ListAPIView):
     serializer_class = AttendanceCheckinDashboardV4Serializer
 
     def get_queryset(self):
-        queryset = AttendanceCheckin.objects.select_related("guard", "shift", "org_location")
+        queryset = AttendanceCheckin.objects.select_related(
+            "guard",
+            "guard__vendor",
+            "shift",
+            "org_location",
+            "site",
+            "edited_by",
+            "created_by",
+            "modified_by",
+        )
 
         location_id = self.request.query_params.get("location")
         user_tz = get_user_timezone_from_request(self.request, location_id=location_id)
@@ -6390,7 +6848,7 @@ class AttendanceCheckinV4ListView(generics.ListAPIView):
                 guard_id__in=guard_ids,
                 timestamp__gte=min_start_utc,
                 timestamp__lt=max_end_utc,
-            ).order_by("timestamp")
+            ).select_related("edited_by").order_by("timestamp")
             
             for log in logs:
                 if log.guard_id not in prefetched_logs:
@@ -7173,11 +7631,14 @@ def generate_attendance_v4_excel_report_internal(
     role=None,
     site_id=None,
     site_scope_extra_q=None,
+    allowed_columns=None,
 ):
     """
     V4 attendance export helper: Optimized by bulk-fetching CheckInLogs.
     """
-    queryset = AttendanceCheckin.objects.select_related("guard", "shift", "org_location")
+    queryset = AttendanceCheckin.objects.select_related(
+        "guard", "guard__vendor", "shift", "org_location", "site", "edited_by"
+    )
 
     if request:
         user_tz = get_user_timezone_from_request(request, location_id=location_id)
@@ -7292,11 +7753,40 @@ def generate_attendance_v4_excel_report_internal(
     wb = Workbook()
     ws = wb.active
     ws.title = "Attendance Checkins V4"
-    ws.append([
-        "Shift Date", "Name", "Emp Code", "Designation", "Vendor", "Shift", "Location",
-        "First Checkin", "Last Checkout", "Checkin Count", "Checkout Count",
-        "Live State", "Sessions", "Duration (HH:MM)", "PA Status", "Remarks",
-    ])
+
+    # When allowed_columns is None, preserve exact legacy 16 columns.
+    # When allowed_columns is a set, filter columns cleanly in canonical order.
+    column_specs = [
+        ("date", "Shift Date"),
+        ("name", "Name"),
+        ("emp_code", "Emp Code"),
+        ("designation", "Designation"),
+        ("vendor", "Vendor"),
+        ("shift", "Shift"),
+        ("location", "Location"),
+        ("site", "Site"),
+        ("checkin_time", "First Checkin"),
+        ("checkout_time", "Last Checkout"),
+        ("count", "Checkin Count"),
+        ("count", "Checkout Count"),
+        ("live_state", "Live State"),
+        ("sessions", "Sessions"),
+        ("duration", "Duration (HH:MM)"),
+        ("status", "PA Status"),
+        ("status", "Remarks"),
+        ("regularised", "Regularised"),
+        ("regularised", "Regularisation Reason"),
+    ]
+    if allowed_columns is None:
+        active_specs = [
+            spec for spec in column_specs if spec[0] not in ("site", "regularised")
+        ]
+    else:
+        active_specs = [spec for spec in column_specs if spec[0] in allowed_columns]
+
+    headers = [spec[1] for spec in active_specs]
+    if headers:
+        ws.append(headers)
 
     rows = []
     for obj in page_items:
@@ -7304,17 +7794,19 @@ def generate_attendance_v4_excel_report_internal(
         guard_logs = prefetched_logs.get(obj.guard_id, [])
         source_dt = obj.checkin_time or obj.created_on
         shift_day = obj.shift_date or to_user_timezone(source_dt, user_tz).date()
-        if obj.shift.end_time <= obj.shift.start_time and obj.shift_date is None:
+        if obj.shift and obj.shift.end_time <= obj.shift.start_time and obj.shift_date is None:
             if to_user_timezone(source_dt, user_tz).time() < obj.shift.end_time:
                 shift_day = shift_day - timedelta(days=1)
         
-        s_u = combine_date_time_in_user_tz(shift_day, obj.shift.start_time, user_tz).astimezone(pytz.UTC) - timedelta(minutes=grace_minutes)
-        if obj.shift.end_time <= obj.shift.start_time:
-            e_u = combine_date_time_in_user_tz(shift_day + timedelta(days=1), obj.shift.end_time, user_tz).astimezone(pytz.UTC) + timedelta(minutes=grace_minutes)
+        if obj.shift:
+            s_u = combine_date_time_in_user_tz(shift_day, obj.shift.start_time, user_tz).astimezone(pytz.UTC) - timedelta(minutes=grace_minutes)
+            if obj.shift.end_time <= obj.shift.start_time:
+                e_u = combine_date_time_in_user_tz(shift_day + timedelta(days=1), obj.shift.end_time, user_tz).astimezone(pytz.UTC) + timedelta(minutes=grace_minutes)
+            else:
+                e_u = combine_date_time_in_user_tz(shift_day, obj.shift.end_time, user_tz).astimezone(pytz.UTC) + timedelta(minutes=grace_minutes)
+            matched_logs = [l for l in guard_logs if l.assignment_id == obj.assignment_id and l.shift_id == obj.shift_id and s_u <= l.timestamp < e_u]
         else:
-            e_u = combine_date_time_in_user_tz(shift_day, obj.shift.end_time, user_tz).astimezone(pytz.UTC) + timedelta(minutes=grace_minutes)
-
-        matched_logs = [l for l in guard_logs if l.assignment_id == obj.assignment_id and l.shift_id == obj.shift_id and s_u <= l.timestamp < e_u]
+            matched_logs = []
         
         lines = []
         open_checkin = None
@@ -7349,40 +7841,68 @@ def generate_attendance_v4_excel_report_internal(
         s_date_key = obj.shift_date or (effective_dt.date() if effective_dt else date.min)
         
         vendor_str = getattr(getattr(obj.guard, "vendor", None), "name", None) or "-"
+        designation_val = (getattr(obj.guard, "role", None) or "").strip()
+        is_reg = bool(
+            getattr(obj, "is_regularised", False)
+            or getattr(obj, "edited_by_id", None)
+            or getattr(obj, "edited_on", None)
+        )
+        remarks_val = ", ".join(
+            ["Missed Checked-out"]
+            if first_checkin and not last_checkout
+            else (["Missed Check-in"] if not first_checkin and obj.shift else [])
+        )
+        value_map = {
+            "Shift Date": s_date_key.strftime('%Y-%m-%d') if s_date_key != date.min else "",
+            "Name": obj.guard.name,
+            "Emp Code": getattr(obj.guard, "employee_code", None) or "",
+            "Designation": designation_val,
+            "Vendor": vendor_str,
+            "Shift": obj.shift.name if obj.shift else "",
+            "Location": obj.org_location.name if obj.org_location else "",
+            "Site": obj.site.name if getattr(obj, "site_id", None) and obj.site else "",
+            "First Checkin": first_checkin.strftime('%Y-%m-%d %H:%M:%S') if first_checkin else "",
+            "Last Checkout": last_checkout.strftime('%Y-%m-%d %H:%M:%S') if last_checkout else "",
+            "Checkin Count": int(obj.checkin_count or 0),
+            "Checkout Count": int(obj.checkout_count or 0),
+            "Live State": live_state,
+            "Sessions": session_lines,
+            "Duration (HH:MM)": duration,
+            "PA Status": pa_text,
+            "Remarks": remarks_val,
+            "Regularised": "Yes" if is_reg else "No",
+            "Regularisation Reason": getattr(obj, "edit_reason", None) or "",
+        }
         rows.append((
             s_date_key,
             effective_dt or datetime.min.replace(tzinfo=user_tz),
-            [
-                s_date_key.strftime('%Y-%m-%d') if s_date_key != date.min else "",
-                obj.guard.name,
-                getattr(obj.guard, "employee_code", None) or "",
-                (getattr(obj.guard, "role", None) or "").strip(),
-                vendor_str,
-                obj.shift.name if obj.shift else "",
-                obj.org_location.name if obj.org_location else "",
-                first_checkin.strftime('%Y-%m-%d %H:%M:%S') if first_checkin else "",
-                last_checkout.strftime('%Y-%m-%d %H:%M:%S') if last_checkout else "",
-                int(obj.checkin_count or 0),
-                int(obj.checkout_count or 0),
-                live_state,
-                session_lines,
-                duration,
-                pa_text,
-                ", ".join(["Missed Checked-out"] if first_checkin and not last_checkout else (["Missed Check-in"] if not first_checkin and obj.shift else [])),
-            ],
+            designation_val.upper() or "UNASSIGNED",
+            [value_map[h] for h in headers],
         ))
 
     rows.sort(key=lambda x: (x[0], x[1]), reverse=True)
-    rows.sort(key=lambda x: (str(x[2][3] or "").strip().upper() or "UNASSIGNED"))
-    for _, _, r_data in rows:
-        ws.append(r_data)
+    rows.sort(key=lambda x: x[2])
+    for _, _, _, r_data in rows:
+        if headers:
+            ws.append(r_data)
 
     try:
         from openpyxl.styles import Alignment
-        for row in ws.iter_rows(min_row=2, max_row=ws.max_row, min_col=12, max_col=12):
-            for cell in row: cell.alignment = Alignment(wrap_text=True, vertical="top")
-        ws.column_dimensions['L'].width = 42
-    except: pass
+        from openpyxl.utils import get_column_letter
+        if "Sessions" in headers:
+            sessions_col_idx = headers.index("Sessions") + 1
+            for row in ws.iter_rows(min_row=2, max_row=ws.max_row, min_col=sessions_col_idx, max_col=sessions_col_idx):
+                for cell in row:
+                    cell.alignment = Alignment(wrap_text=True, vertical="top")
+            ws.column_dimensions[get_column_letter(sessions_col_idx)].width = 42
+        if "Regularisation Reason" in headers:
+            reason_col_idx = headers.index("Regularisation Reason") + 1
+            for row in ws.iter_rows(min_row=2, max_row=ws.max_row, min_col=reason_col_idx, max_col=reason_col_idx):
+                for cell in row:
+                    cell.alignment = Alignment(wrap_text=True, vertical="top")
+            ws.column_dimensions[get_column_letter(reason_col_idx)].width = 32
+    except Exception:
+        pass
 
     buffer = BytesIO()
     wb.save(buffer)
@@ -8092,11 +8612,15 @@ def _get_monthly_attendance_summary_data_v2(
         grouped[key]["assignments"].append(a)
 
     gids, lids = [gid for (gid, _) in grouped.keys()], list({lid for (_, lid) in grouped.keys() if lid})
-    w_lookup = set()
+    w_lookup = {}
     if gids:
         wq = AttendanceWeekOff.objects.filter(user_id__in=gids, weekoff_date__gte=start_date, weekoff_date__lte=end_date)
         if location_id or lids: wq = wq.filter(location_id__in=([location_id] if location_id else lids))
-        w_lookup = {(str(u), str(l), wd) for u, l, wd in wq.values_list("user_id", "location_id", "weekoff_date")}
+        for wo in wq.values(
+            "user_id", "location_id", "weekoff_date",
+            "is_regularised", "edit_reason", "edited_by__name", "edited_by_id", "edited_on",
+        ):
+            w_lookup[(str(wo["user_id"]), str(wo["location_id"]), wo["weekoff_date"])] = wo
     
     # Pre-fetch site names if site_id is provided or if we want to show it
     site_names = {}
@@ -8113,9 +8637,10 @@ def _get_monthly_attendance_summary_data_v2(
             shift_date__range=(start_date, end_date),
         )
         for att in base_att_qs.values(
-            'guard_id', 'org_location_id', 'shift_date', 'pa_status', 'last_checkout_time',
+            'id', 'guard_id', 'org_location_id', 'shift_date', 'pa_status', 'last_checkout_time',
             'checkout_time', 'duration_minutes', 'shift_id', 'modified_on',
-            'checkin_time', 'last_checkin_time', 'site_id'
+            'checkin_time', 'last_checkin_time', 'site_id',
+            'is_regularised', 'edit_reason', 'edited_by__name', 'edited_by_id', 'edited_on',
         ):
             key = (str(att['guard_id']), str(att['org_location_id']) if att['org_location_id'] else None, att['shift_date'])
             existing_any = any_site_lookup.get(key)
@@ -8132,9 +8657,10 @@ def _get_monthly_attendance_summary_data_v2(
         elif site_id:
             att_iter = base_att_qs.filter(site_id=site_id)
         for att in att_iter.values(
-            'guard_id', 'org_location_id', 'shift_date', 'pa_status', 'last_checkout_time',
+            'id', 'guard_id', 'org_location_id', 'shift_date', 'pa_status', 'last_checkout_time',
             'checkout_time', 'duration_minutes', 'shift_id', 'modified_on',
-            'checkin_time', 'last_checkin_time', 'site_id'
+            'checkin_time', 'last_checkin_time', 'site_id',
+            'is_regularised', 'edit_reason', 'edited_by__name', 'edited_by_id', 'edited_on',
         ):
             key = (str(att['guard_id']), str(att['org_location_id']) if att['org_location_id'] else None, att['shift_date'])
             existing = a_lookup.get(key)
@@ -8163,11 +8689,28 @@ def _get_monthly_attendance_summary_data_v2(
             "site_name": site_names.get(str(site_id)) if site_id else "",
             "site_map": {},
             "other_site_map": {},
+            "regularised_map": {},
         }
         for date in date_range:
             k = date.strftime("%d-%b")
             if date > today: row[k] = ""; continue
-            if (sgid, slid, date) in w_lookup: row[k] = "W"; continue
+            wo_meta = w_lookup.get((sgid, slid, date))
+            if wo_meta is not None:
+                row[k] = "W"
+                if wo_meta.get("is_regularised") or wo_meta.get("edited_by_id") or wo_meta.get("edited_on"):
+                    row["regularised_map"][k] = {
+                        "is_regularised": True,
+                        "edit_reason": wo_meta.get("edit_reason") or "",
+                        "edited_by_name": wo_meta.get("edited_by__name") or None,
+                        "edited_on": (
+                            to_user_timezone(wo_meta["edited_on"], user_tz).isoformat()
+                            if wo_meta.get("edited_on")
+                            else None
+                        ),
+                        "weekoff_id": str(wo_meta["id"]) if wo_meta.get("id") else None,
+                        "target_date": str(date),
+                    }
+                continue
             if not any(a.start_date <= date <= a.end_date for a in data["assignments"]): row[k] = ""; continue
             att = a_lookup.get((sgid, slid, date))
             if not att:
@@ -8177,6 +8720,19 @@ def _get_monthly_attendance_summary_data_v2(
                 row[k] = ""
                 continue
             row["site_map"][k] = str(att['site_id']) if att.get('site_id') else None
+            if att.get("is_regularised") or att.get("edited_by_id") or att.get("edited_on"):
+                row["regularised_map"][k] = {
+                    "is_regularised": True,
+                    "edit_reason": att.get("edit_reason") or "",
+                    "edited_by_name": att.get("edited_by__name") or None,
+                    "edited_on": (
+                        to_user_timezone(att["edited_on"], user_tz).isoformat()
+                        if att.get("edited_on")
+                        else None
+                    ),
+                    "attendance_id": str(att["id"]) if att.get("id") else None,
+                    "target_date": str(date),
+                }
             if att.get('pa_status'): row[k] = _monthly_normalize_status(att['pa_status'])
             elif att.get('checkout_time') or att.get('last_checkout_time'):
                  s_obj = next((a.shift for a in data['assignments'] if a.shift_id == att['shift_id']), None)

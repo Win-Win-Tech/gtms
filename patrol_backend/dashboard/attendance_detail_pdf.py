@@ -163,7 +163,7 @@ def _duration_hrs_min(hhmm: str) -> str:
         return "0 Hrs 0 Min"
 
 
-def build_daily_attendance_detail_pdf_bytes(context, employee_groups):
+def build_daily_attendance_detail_pdf_bytes(context, employee_groups, allowed_columns=None):
     from reportlab.lib import colors
     from reportlab.lib.enums import TA_CENTER, TA_LEFT, TA_RIGHT
     from reportlab.lib.pagesizes import A4, landscape
@@ -307,111 +307,243 @@ def build_daily_attendance_detail_pdf_bytes(context, employee_groups):
 
     story = []
 
-    col_headers = [
-        "Att. Date",
-        "InTime",
-        "OutTime",
-        "Shift",
-        "S. InTime",
-        "S. OutTime",
-        "Work Dur.",
-        "Tot. Dur.",
-        "Status",
-        "Punch Records",
-    ]
-    col_ratios = [0.09, 0.06, 0.06, 0.08, 0.07, 0.07, 0.07, 0.07, 0.11, 0.32]
-    ratio_sum = sum(col_ratios)
-    col_widths = [content_width * (r / ratio_sum) for r in col_ratios]
+    def _cell(text):
+        if not text:
+            return ""
+        return Paragraph(str(text).replace("&", "&amp;"), cell_style)
 
-    data_table_style = TableStyle(
-        [
-            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#D9E1F2")),
-            ("FONTNAME", (0, 0), (-1, -1), "Helvetica-Bold"),
-            ("FONTSIZE", (0, 0), (-1, 0), 10),
-            ("FONTSIZE", (0, 1), (-1, -1), 9),
-            ("GRID", (0, 0), (-1, -1), 0.35, colors.grey),
-            ("VALIGN", (0, 0), (-1, -1), "TOP"),
-            ("ALIGN", (0, 0), (-1, 0), "CENTER"),
-            ("ALIGN", (0, 1), (-1, -1), "LEFT"),
-            ("TOPPADDING", (0, 0), (-1, -1), 4),
-            ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
-            ("LEFTPADDING", (0, 0), (-1, -1), 3),
-            ("RIGHTPADDING", (0, 0), (-1, -1), 3),
-        ]
+    def _header_cell(text):
+        if not text:
+            return ""
+        return Paragraph(str(text).replace("&", "&amp;"), header_cell_style)
+
+    use_flat_mode = (
+        allowed_columns is not None
+        and "shift" not in allowed_columns
+        and "sessions" not in allowed_columns
     )
 
-    for group in employee_groups:
-        block = []
-        emp_code = group.get("emp_code") or "—"
-        emp_name = group.get("emp_name") or "—"
-        vendor = group.get("vendor") or "—"
-        block.append(
-            Paragraph(
-                f"Emp Code: {emp_code} &nbsp;&nbsp;&nbsp;&nbsp; "
-                f"Employee Name: {emp_name} &nbsp;&nbsp;&nbsp;&nbsp; "
-                f"Vendor: {vendor}",
-                emp_line_style,
-            )
+    if use_flat_mode:
+        raw_rows = list(context.get("detail_rows") or [])
+        if not raw_rows and employee_groups:
+            for grp in employee_groups:
+                raw_rows.extend(grp.get("rows") or [])
+
+        # Ensure strictly one record per employee per day
+        by_emp_day = {}
+        for r in raw_rows:
+            day_key = (str(r.get("guard_id") or r.get("emp_code") or r.get("emp_name") or ""), r.get("att_date"))
+            existing = by_emp_day.get(day_key)
+            if not existing:
+                by_emp_day[day_key] = dict(r)
+            else:
+                existing["work_minutes"] = int(existing.get("work_minutes") or 0) + int(r.get("work_minutes") or 0)
+                m = existing["work_minutes"]
+                hhmm = f"{m // 60:02}:{m % 60:02}"
+                existing["work_dur"] = hhmm
+                existing["tot_dur"] = hhmm
+                if r.get("in_time") and (not existing.get("in_time") or r["in_time"] < existing["in_time"]):
+                    existing["in_time"] = r["in_time"]
+                if r.get("out_time") and (not existing.get("out_time") or r["out_time"] > existing["out_time"]):
+                    existing["out_time"] = r["out_time"]
+                existing["checkin_count"] = int(existing.get("checkin_count") or 0) + int(r.get("checkin_count") or 0)
+                existing["checkout_count"] = int(existing.get("checkout_count") or 0) + int(r.get("checkout_count") or 0)
+                if r.get("is_regularised"):
+                    existing["is_regularised"] = True
+                if r.get("edit_reason"):
+                    prev_reason = existing.get("edit_reason") or ""
+                    if r["edit_reason"] not in prev_reason:
+                        existing["edit_reason"] = f"{prev_reason}; {r['edit_reason']}".strip("; ")
+
+        flat_rows = sorted(
+            by_emp_day.values(),
+            key=lambda r: (
+                -(r["att_date"].toordinal() if r.get("att_date") else 0),
+                str(r.get("emp_code") or "").lower(),
+                str(r.get("emp_name") or "").lower(),
+            ),
         )
 
-        def _cell(text):
-            if not text:
-                return ""
-            return Paragraph(str(text).replace("&", "&amp;"), cell_style)
+        flat_col_specs = [
+            ("emp_code", "Employee ID", 0.10, lambda r: r.get("emp_code") or "—"),
+            ("name", "Name", 0.16, lambda r: r.get("emp_name") or "—"),
+            ("designation", "Designation", 0.12, lambda r: r.get("designation") or "—"),
+            ("vendor", "Vendor", 0.11, lambda r: r.get("vendor") or "—"),
+            ("location", "Location", 0.12, lambda r: r.get("location_name") or "—"),
+            ("site", "Site", 0.12, lambda r: r.get("site_name") or "—"),
+            ("date", "Attendance Date", 0.12, lambda r: r.get("att_date_display") or "—"),
+            ("checkin_time", "Check-in Time", 0.10, lambda r: r.get("in_time") or "—"),
+            ("checkout_time", "Check-out Time", 0.10, lambda r: r.get("out_time") or "—"),
+            ("count", "Punch Count", 0.08, lambda r: f"{int(r.get('checkin_count') or 0)}/{int(r.get('checkout_count') or 0)}"),
+            ("duration", "Total Duty Hours", 0.12, lambda r: r.get("work_dur") or "00:00"),
+            ("status", "Status", 0.11, lambda r: r.get("status") or "—"),
+            ("live_state", "Live State", 0.10, lambda r: r.get("live_state") or "—"),
+            ("regularised", "Regularised", 0.08, lambda r: "Yes" if r.get("is_regularised") else "No"),
+            ("regularised", "Reason", 0.16, lambda r: r.get("edit_reason") or "—"),
+        ]
+        active_cols = [spec for spec in flat_col_specs if spec[0] in allowed_columns]
 
-        def _header_cell(text):
-            if not text:
-                return ""
-            return Paragraph(str(text).replace("&", "&amp;"), header_cell_style)
+        if not flat_rows:
+            story.append(Paragraph("No attendance records for the selected filters.", meta_style))
+        elif not active_cols:
+            story.append(Paragraph("No columns enabled for export.", meta_style))
+        else:
+            weight_sum = sum(spec[2] for spec in active_cols) or 1.0
+            flat_widths = [content_width * (spec[2] / weight_sum) for spec in active_cols]
+            table_data = [[_header_cell(spec[1]) for spec in active_cols]]
+            total_minutes = 0
+            for row in flat_rows:
+                total_minutes += int(row.get("work_minutes") or 0)
+                table_data.append([_cell(spec[3](row)) for spec in active_cols])
 
-        table_data = [[_header_cell(h) for h in col_headers]]
-        for row in group.get("rows") or []:
-            punch = row.get("punch_records") or ""
-            punch_para = (
-                Paragraph(punch.replace("&", "&amp;"), punch_style) if punch else ""
-            )
-            table_data.append(
+            total_hhmm = f"{total_minutes // 60:02}:{total_minutes % 60:02}"
+            total_hrs_min = _duration_hrs_min(total_hhmm)
+            num_cols = len(active_cols)
+            summary_style_cmds = [
+                ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#D9E1F2")),
+                ("BACKGROUND", (0, -1), (-1, -1), colors.HexColor("#EEF2FF")),
+                ("FONTNAME", (0, 0), (-1, -1), "Helvetica-Bold"),
+                ("FONTSIZE", (0, 0), (-1, 0), 9.5),
+                ("FONTSIZE", (0, 1), (-1, -1), 9),
+                ("GRID", (0, 0), (-1, -1), 0.35, colors.grey),
+                ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                ("ALIGN", (0, 0), (-1, 0), "CENTER"),
+                ("ALIGN", (0, 1), (-1, -1), "LEFT"),
+                ("TOPPADDING", (0, 0), (-1, -1), 4),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+                ("LEFTPADDING", (0, 0), (-1, -1), 4),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 4),
+            ]
+            if num_cols >= 2:
+                split_idx = max(1, num_cols // 2)
+                summary_row = [""] * num_cols
+                summary_row[0] = _cell(f"Total Records: {len(flat_rows)}")
+                summary_row[split_idx] = _cell(f"Total Duty Hours: {total_hrs_min}")
+                table_data.append(summary_row)
+                if split_idx - 1 > 0:
+                    summary_style_cmds.append(("SPAN", (0, -1), (split_idx - 1, -1)))
+                if num_cols - 1 > split_idx:
+                    summary_style_cmds.append(("SPAN", (split_idx, -1), (num_cols - 1, -1)))
+            else:
+                table_data.append([_cell(f"Total Records: {len(flat_rows)} | Total Duty Hours: {total_hrs_min}")])
+
+            flat_tbl = Table(table_data, colWidths=flat_widths, repeatRows=1)
+            flat_tbl.setStyle(TableStyle(summary_style_cmds))
+            flat_tbl.hAlign = "LEFT"
+            story.append(flat_tbl)
+    else:
+        grouped_col_specs = [
+            ("date", "Att. Date", 0.09, lambda r: _cell(r.get("att_date_display") or "")),
+            ("checkin_time", "InTime", 0.06, lambda r: _cell(r.get("in_time") or "")),
+            ("checkout_time", "OutTime", 0.06, lambda r: _cell(r.get("out_time") or "")),
+            ("shift", "Shift", 0.08, lambda r: _cell(r.get("shift_name") or "")),
+            ("shift", "S. InTime", 0.07, lambda r: _cell(r.get("sched_in") or "")),
+            ("shift", "S. OutTime", 0.07, lambda r: _cell(r.get("sched_out") or "")),
+            ("duration", "Work Dur.", 0.07, lambda r: _cell(r.get("work_dur") or "00:00")),
+            ("duration", "Tot. Dur.", 0.07, lambda r: _cell(r.get("tot_dur") or "00:00")),
+            ("status", "Status", 0.11, lambda r: _cell(r.get("status") or "")),
+            (
+                "sessions",
+                "Punch Records",
+                0.32,
+                lambda r: Paragraph((r.get("punch_records") or "").replace("&", "&amp;"), punch_style)
+                if r.get("punch_records")
+                else "",
+            ),
+        ]
+        if allowed_columns is not None and "regularised" in allowed_columns:
+            grouped_col_specs.extend(
                 [
-                    _cell(row.get("att_date_display") or ""),
-                    _cell(row.get("in_time") or ""),
-                    _cell(row.get("out_time") or ""),
-                    _cell(row.get("shift_name") or ""),
-                    _cell(row.get("sched_in") or ""),
-                    _cell(row.get("sched_out") or ""),
-                    _cell(row.get("work_dur") or "00:00"),
-                    _cell(row.get("tot_dur") or "00:00"),
-                    _cell(row.get("status") or ""),
-                    punch_para,
+                    ("regularised", "Regularised", 0.07, lambda r: _cell("Yes" if r.get("is_regularised") else "No")),
+                    ("regularised", "Reason", 0.14, lambda r: _cell(r.get("edit_reason") or "")),
                 ]
             )
 
-        tbl = Table(table_data, colWidths=col_widths, repeatRows=1)
-        tbl.setStyle(data_table_style)
-        tbl.hAlign = "LEFT"
-        block.append(tbl)
+        if allowed_columns is None:
+            active_grouped_specs = grouped_col_specs
+        else:
+            active_grouped_specs = [spec for spec in grouped_col_specs if spec[0] in allowed_columns]
 
-        present_days = group.get("present_days", 0)
-        present_display = (
-            str(int(present_days))
-            if present_days == int(present_days)
-            else f"{present_days:.1f}"
+        col_headers = [spec[1] for spec in active_grouped_specs]
+        col_ratios = [spec[2] for spec in active_grouped_specs]
+        ratio_sum = sum(col_ratios) or 1.0
+        col_widths = [content_width * (r / ratio_sum) for r in col_ratios]
+
+        data_table_style = TableStyle(
+            [
+                ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#D9E1F2")),
+                ("FONTNAME", (0, 0), (-1, -1), "Helvetica-Bold"),
+                ("FONTSIZE", (0, 0), (-1, 0), 10),
+                ("FONTSIZE", (0, 1), (-1, -1), 9),
+                ("GRID", (0, 0), (-1, -1), 0.35, colors.grey),
+                ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                ("ALIGN", (0, 0), (-1, 0), "CENTER"),
+                ("ALIGN", (0, 1), (-1, -1), "LEFT"),
+                ("TOPPADDING", (0, 0), (-1, -1), 4),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+                ("LEFTPADDING", (0, 0), (-1, -1), 3),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 3),
+            ]
         )
-        total_dur = _duration_hrs_min(group.get("total_duration") or "00:00")
-        block.append(
-            Paragraph(
-                f"Total Duration={total_dur} , "
-                f"PresentDays={present_display} , "
-                "Leaves=0 , Holiday=0 , "
-                f"AbsentDays={int(group.get('absent_days') or 0)} , "
-                "Weekly Off =0",
-                summary_style,
+
+        for group in employee_groups:
+            block = []
+            emp_code = group.get("emp_code") or "—"
+            emp_name = group.get("emp_name") or "—"
+            designation = group.get("designation") or "—"
+            vendor = group.get("vendor") or "—"
+            if allowed_columns is None:
+                emp_line_text = (
+                    f"Emp Code: {emp_code} &nbsp;&nbsp;&nbsp;&nbsp; "
+                    f"Employee Name: {emp_name} &nbsp;&nbsp;&nbsp;&nbsp; "
+                    f"Vendor: {vendor}"
+                )
+            else:
+                parts = []
+                if "emp_code" in allowed_columns:
+                    parts.append(f"Emp Code: {emp_code}")
+                if "name" in allowed_columns:
+                    parts.append(f"Employee Name: {emp_name}")
+                if "designation" in allowed_columns:
+                    parts.append(f"Designation: {designation}")
+                if "vendor" in allowed_columns:
+                    parts.append(f"Vendor: {vendor}")
+                emp_line_text = " &nbsp;&nbsp;&nbsp;&nbsp; ".join(parts) if parts else "Employee Record"
+
+            block.append(Paragraph(emp_line_text, emp_line_style))
+
+            if active_grouped_specs:
+                table_data = [[_header_cell(h) for h in col_headers]]
+                for row in group.get("rows") or []:
+                    table_data.append([spec[3](row) for spec in active_grouped_specs])
+
+                tbl = Table(table_data, colWidths=col_widths, repeatRows=1)
+                tbl.setStyle(data_table_style)
+                tbl.hAlign = "LEFT"
+                block.append(tbl)
+
+            present_days = group.get("present_days", 0)
+            present_display = (
+                str(int(present_days))
+                if present_days == int(present_days)
+                else f"{present_days:.1f}"
             )
-        )
-        block.append(Spacer(1, 20))
-        story.extend(block)
+            total_dur = _duration_hrs_min(group.get("total_duration") or "00:00")
+            block.append(
+                Paragraph(
+                    f"Total Duration={total_dur} , "
+                    f"PresentDays={present_display} , "
+                    "Leaves=0 , Holiday=0 , "
+                    f"AbsentDays={int(group.get('absent_days') or 0)} , "
+                    "Weekly Off =0",
+                    summary_style,
+                )
+            )
+            block.append(Spacer(1, 20))
+            story.extend(block)
 
-    if not employee_groups:
-        story.append(Paragraph("No attendance records for the selected filters.", meta_style))
+        if not employee_groups:
+            story.append(Paragraph("No attendance records for the selected filters.", meta_style))
 
     doc.build(
         story,
@@ -435,6 +567,7 @@ def generate_attendance_v4_pdf_report_internal(
     role=None,
     site_id=None,
     site_scope_extra_q=None,
+    allowed_columns=None,
 ):
     context = gather_attendance_v4_export_context(
         date_filter=date_filter,
@@ -452,7 +585,9 @@ def generate_attendance_v4_pdf_report_internal(
         site_scope_extra_q=site_scope_extra_q,
     )
     employee_groups = group_detail_rows_by_employee(context["detail_rows"])
-    pdf_bytes = build_daily_attendance_detail_pdf_bytes(context, employee_groups)
+    pdf_bytes = build_daily_attendance_detail_pdf_bytes(
+        context, employee_groups, allowed_columns=allowed_columns
+    )
     filename = f"attendance_detail_{timezone.now().strftime('%Y%m%d%H%M%S')}.pdf"
     file_path = os.path.join(settings.MEDIA_ROOT, filename)
     os.makedirs(settings.MEDIA_ROOT, exist_ok=True)

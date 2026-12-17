@@ -324,10 +324,10 @@ class LocationViewSet(viewsets.ModelViewSet):
         
         # Explicitly duplicate default roles for this new location
         try:
-            from authapp.models import Role
+            from authapp.models import Role, copy_role_report_column_configs
             global_roles = Role.objects.filter(location__isnull=True)
             for g_role in global_roles:
-                Role.objects.get_or_create(
+                local_role, _ = Role.objects.get_or_create(
                     name=g_role.name,
                     location=instance,
                     defaults={
@@ -339,6 +339,7 @@ class LocationViewSet(viewsets.ModelViewSet):
                         'page_access': g_role.page_access or {},
                     }
                 )
+                copy_role_report_column_configs(g_role, local_role, actor=self.request.user)
             logger.info(f"Successfully duplicated default roles for new organization: {instance.name}")
         except Exception as e:
             logger.error(f"Failed to duplicate roles for location {instance.id}: {str(e)}")

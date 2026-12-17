@@ -1,18 +1,20 @@
 import uuid
+from collections.abc import Mapping
 
 from rest_framework import generics, permissions, filters, status, viewsets
 from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
 from rest_framework.response import Response
 from rest_framework.views import APIView
 from rest_framework.permissions import IsAuthenticated
-from rest_framework.exceptions import ValidationError
+from rest_framework.exceptions import PermissionDenied, ValidationError
 from django.contrib.auth import authenticate
 from rest_framework_simplejwt.tokens import RefreshToken
 from rest_framework_simplejwt.exceptions import TokenError
 from scheduler.models import SiteSetting, Location
-from django.db.models import Q, F
+from django.db import transaction
+from django.db.models import F, Prefetch, Q
 from django.utils import timezone
-from .models import User, Role
+from .models import User, Role, RoleReportColumnConfig, copy_role_report_column_configs
 from .serializers import (
     UserSerializer,
     RoleSerializer,
@@ -100,6 +102,22 @@ def build_login_client_fields(request, user):
         is_allow_edit = True
         is_allow_create = True
 
+    from .permission_catalog import is_sub_super_admin_role, is_super_admin_user
+
+    report_columns = {}
+    if (
+        role_obj
+        and not user.is_superuser
+        and not is_super_admin_user(user)
+        and not is_sub_super_admin_role(getattr(user, "role", None))
+    ):
+        for cfg in RoleReportColumnConfig.objects.filter(role=role_obj):
+            if cfg.enabled:
+                report_columns[cfg.report_key] = {
+                    "enabled": True,
+                    "columns": dict(cfg.columns or {}),
+                }
+
     is_qr_scan_enabled = getattr(user.location, "is_qr_scan_enable", False) if user.location else False
 
     site_settings_dict = {}
@@ -148,6 +166,7 @@ def build_login_client_fields(request, user):
         "is_allow_create": is_allow_create,
         "permissions": role_permissions,
         "page_access": page_access,
+        "report_columns": report_columns,
         "is_superuser": user.is_superuser,
         "location_id": str(user.location.id) if user.location else None,
         "timezone": user.timezone,
@@ -324,6 +343,13 @@ class UserCreateView(generics.CreateAPIView):
     permission_classes = [permissions.AllowAny]
     parser_classes = [JSONParser, MultiPartParser, FormParser]
 
+    def perform_create(self, serializer):
+        actor = getattr(self.request, "user", None)
+        if actor is not None and getattr(actor, "is_authenticated", False):
+            serializer.save(created_by=actor, modified_by=actor)
+        else:
+            serializer.save()
+
     def create(self, request, *args, **kwargs):
         # Phase 9 org-users: sparse audit only (never log password/tokens).
         from scheduler.audit_helpers import (
@@ -379,6 +405,42 @@ class UserUpdateView(generics.UpdateAPIView):
     permission_classes = [permissions.IsAuthenticated]
     lookup_field = 'id'
     parser_classes = [JSONParser, MultiPartParser, FormParser]
+
+    def perform_update(self, serializer):
+        actor = getattr(self.request, "user", None)
+        actor = actor if actor is not None and getattr(actor, "is_authenticated", False) else None
+
+        raw_reason = None
+        if isinstance(self.request.data, Mapping):
+            raw_reason = self.request.data.get("reason")
+            if raw_reason is None:
+                raw_reason = self.request.data.get("edit_reason")
+        reason = raw_reason.strip() if isinstance(raw_reason, str) else ""
+
+        if reason:
+            now_ts = timezone.now()
+            updated_user = serializer.save(
+                modified_by=actor,
+                edited_by=actor,
+                edited_on=now_ts,
+                edit_reason=reason,
+            )
+            from dashboard.regularisation import record_edit_reason
+
+            record_edit_reason(
+                entity_type="user",
+                target_id=updated_user.id,
+                action="edit_user",
+                reason=reason,
+                performed_by=actor,
+                performed_on=now_ts,
+                target_user=updated_user,
+                org_location_id=getattr(updated_user, "location_id", None),
+            )
+        elif actor is not None:
+            serializer.save(modified_by=actor)
+        else:
+            serializer.save()
 
     def update(self, request, *args, **kwargs):
         # Phase 9 org-users: sparse audit only (never log password/tokens).
@@ -459,15 +521,39 @@ class ToggleUserActiveView(APIView):
     def patch(self, request, id):
         try:
             from authapp.permission_catalog import require_detailed_permission
+            from dashboard.regularisation import record_edit_reason, require_reason
+            from patrol_backend.utils.timezone_utils import get_user_timezone_from_request, to_user_timezone
 
             require_detailed_permission(request, "Users", tab="user_list", action="toggle_active")
+            reason = require_reason(request.data)
             user = User.objects.get(id=id)
+            actor = request.user if getattr(request.user, "is_authenticated", False) else None
+            now_ts = timezone.now()
             user.is_active = not user.is_active
+            user.modified_by = actor
+            user.edited_by = actor
+            user.edited_on = now_ts
+            user.edit_reason = reason
             user.save()
+            record_edit_reason(
+                entity_type="user",
+                target_id=user.id,
+                action="toggle_user_active",
+                reason=reason,
+                performed_by=actor,
+                performed_on=now_ts,
+                target_user=user,
+                org_location_id=getattr(user, "location_id", None),
+            )
+            org_tz = get_user_timezone_from_request(request, location_id=getattr(user, "location_id", None))
             return Response(api_response("success", "User active status toggled", {
                 "id": str(user.id),
-                "is_active": user.is_active
+                "is_active": user.is_active,
+                "edit_reason": user.edit_reason,
+                "edited_on": to_user_timezone(user.edited_on, org_tz).isoformat() if user.edited_on else None,
             }, status.HTTP_200_OK))
+        except ValidationError as e:
+            return Response(api_response("error", "Validation failed", e.detail, status.HTTP_400_BAD_REQUEST), status=status.HTTP_400_BAD_REQUEST)
         except PermissionDenied as e:
             return Response(api_response("error", str(e), None, status.HTTP_403_FORBIDDEN), status=status.HTTP_403_FORBIDDEN)
         except User.DoesNotExist:
@@ -918,7 +1004,7 @@ class RoleViewSet(viewsets.ModelViewSet):
             # SUPPORT stays global-only; never seed into organisation role lists.
             if (g_role.name or "").strip().lower() == "support":
                 continue
-            Role.objects.get_or_create(
+            local_role, _ = Role.objects.get_or_create(
                 name=g_role.name,
                 location=loc,
                 defaults={
@@ -930,6 +1016,7 @@ class RoleViewSet(viewsets.ModelViewSet):
                     'page_access': g_role.page_access or {},
                 },
             )
+            copy_role_report_column_configs(g_role, local_role)
 
     def get_queryset(self):
         user = self.request.user
@@ -954,8 +1041,8 @@ class RoleViewSet(viewsets.ModelViewSet):
             queryset = queryset.exclude(name__iexact='admin')
             # SUPPORT role is Super-Admin managed only
             queryset = queryset.exclude(name__iexact='support')
-        
-        return queryset
+
+        return queryset.prefetch_related("report_column_configs")
 
     def _resolve_create_location(self, user):
         """Return Location instance for org-scoped create, or None for global template."""
@@ -1058,3 +1145,261 @@ class RoleViewSet(viewsets.ModelViewSet):
             elif user.location and not user.is_superuser:
                 qs = qs.filter(location=user.location)
             qs.update(role=new_name)
+
+
+def _resolve_report_column_roles_queryset(user, raw_location_id):
+    """
+    Resolve Role queryset for report column config APIs using RoleViewSet scoping.
+    Returns (queryset, is_location_allowed).
+    """
+    from .permission_catalog import is_super_admin_user
+
+    location_id = RoleViewSet._normalize_location_id(raw_location_id)
+    is_super = bool(getattr(user, "is_superuser", False) or is_super_admin_user(user))
+
+    if location_id:
+        if not is_super and (not user.location_id or str(user.location_id) != location_id):
+            return Role.objects.none(), False
+        RoleViewSet._ensure_location_roles(location_id)
+        queryset = Role.objects.filter(location_id=location_id)
+    elif is_super:
+        queryset = Role.objects.filter(location__isnull=True)
+    elif user.location_id:
+        RoleViewSet._ensure_location_roles(user.location_id)
+        queryset = Role.objects.filter(location_id=user.location_id)
+    else:
+        return Role.objects.none(), False
+
+    queryset = queryset.exclude(
+        Q(name__iexact="support")
+        | Q(name__iexact="sub_super_admin")
+        | Q(name__iexact="sub-super-admin")
+        | Q(name__iexact="subsuperadmin")
+    )
+    if not getattr(user, "is_superuser", False):
+        queryset = queryset.exclude(name__iexact="admin")
+
+    return queryset.order_by("id"), True
+
+
+def _serialize_report_column_roles(queryset, report_key):
+    from .permission_catalog import REPORT_COLUMN_CATALOG
+
+    col_defs = REPORT_COLUMN_CATALOG[report_key]
+    valid_keys = {col["key"] for col in col_defs}
+    roles = queryset.prefetch_related(
+        Prefetch(
+            "report_column_configs",
+            queryset=RoleReportColumnConfig.objects.filter(report_key=report_key).select_related("modified_by"),
+            to_attr="prefetched_report_configs",
+        )
+    )
+    roles_payload = []
+    for role in roles:
+        configs = getattr(role, "prefetched_report_configs", None) or []
+        cfg = configs[0] if configs else None
+        cols = dict(cfg.columns or {}) if (cfg and isinstance(cfg.columns, dict)) else {}
+        selected_count = sum(1 for k in valid_keys if bool(cols.get(k)))
+        modified_by_name = None
+        if cfg and cfg.modified_by:
+            modified_by_name = (cfg.modified_by.name or "").strip() or cfg.modified_by.email or None
+        roles_payload.append({
+            "role_id": role.id,
+            "role_name": role.name,
+            "is_global": role.location_id is None,
+            "enabled": bool(cfg.enabled) if cfg else False,
+            "columns": cols,
+            "selected_count": selected_count,
+            "modified_by_name": modified_by_name,
+            "modified_on": cfg.modified_on.isoformat() if cfg and cfg.modified_on else None,
+        })
+
+    return {
+        "report_key": report_key,
+        "available_columns": list(col_defs),
+        "roles": roles_payload,
+    }
+
+
+def _upsert_role_report_column_config(role, report_key, enabled, columns, actor):
+    cfg, created = RoleReportColumnConfig.objects.get_or_create(
+        role=role,
+        report_key=report_key,
+        defaults={
+            "enabled": bool(enabled),
+            "columns": dict(columns),
+            "created_by": actor,
+            "modified_by": actor,
+        },
+    )
+    if not created:
+        cfg.enabled = bool(enabled)
+        cfg.columns = dict(columns)
+        cfg.modified_by = actor
+        cfg.save(update_fields=["enabled", "columns", "modified_by", "modified_on"])
+    return cfg
+
+
+class RoleReportColumnConfigView(APIView):
+    """GET /auth/report-columns/ — list report column visibility configs for scoped roles."""
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request):
+        from .permission_catalog import REPORT_COLUMN_CATALOG
+
+        report_key = (request.query_params.get("report_key") or "attendance_report").strip()
+        if report_key not in REPORT_COLUMN_CATALOG:
+            raise ValidationError({"report_key": f"Unsupported report_key '{report_key}'."})
+
+        queryset, _ = _resolve_report_column_roles_queryset(
+            request.user,
+            request.query_params.get("location_id"),
+        )
+        return Response(
+            _serialize_report_column_roles(queryset, report_key),
+            status=status.HTTP_200_OK,
+        )
+
+
+class RoleReportColumnBulkApplyView(APIView):
+    """POST /auth/report-columns/bulk-apply/ — bulk update report column config for roles."""
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    @staticmethod
+    def _coerce_bool(raw):
+        if isinstance(raw, bool):
+            return raw
+        if isinstance(raw, (int, float)) and raw in (0, 1):
+            return bool(raw)
+        if isinstance(raw, str):
+            norm = raw.strip().lower()
+            if norm in ("true", "1", "yes"):
+                return True
+            if norm in ("false", "0", "no"):
+                return False
+        raise ValidationError({"enabled": "enabled must be a boolean."})
+
+    @staticmethod
+    def _normalize_columns(raw_columns, valid_keys):
+        if isinstance(raw_columns, dict):
+            unknown = [str(k) for k in raw_columns.keys() if k not in valid_keys]
+            if unknown:
+                raise ValidationError({"columns": f"Unknown column keys: {', '.join(unknown)}"})
+            return {k: bool(raw_columns.get(k, False)) for k in valid_keys}
+        if isinstance(raw_columns, list):
+            unknown = [str(k) for k in raw_columns if not isinstance(k, str) or k not in valid_keys]
+            if unknown:
+                raise ValidationError({"columns": f"Unknown column keys: {', '.join(unknown)}"})
+            selected = set(raw_columns)
+            return {k: (k in selected) for k in valid_keys}
+        raise ValidationError({"columns": "columns must be an object or list of column keys."})
+
+    def post(self, request):
+        from .permission_catalog import (
+            REPORT_COLUMN_CATALOG,
+            is_sub_super_admin_role,
+            is_super_admin_user,
+            require_detailed_permission,
+        )
+
+        require_detailed_permission(request, "Role Management", action="edit_role")
+
+        user = request.user
+        role_name = (getattr(user, "role", "") or "").strip().lower()
+        if is_sub_super_admin_role(role_name) or role_name == "guard":
+            raise PermissionDenied("You do not have permission to manage role report columns.")
+        if not user.is_superuser and not is_super_admin_user(user) and not user.location_id:
+            raise PermissionDenied("You do not have permission to manage global role report columns.")
+
+        raw_location_id = (
+            request.query_params.get("location_id")
+            if request.query_params.get("location_id") is not None
+            else request.data.get("location_id")
+        )
+        queryset, allowed_loc = _resolve_report_column_roles_queryset(user, raw_location_id)
+        if not allowed_loc:
+            raise PermissionDenied("You do not have permission to manage roles for this location.")
+
+        report_key = (request.data.get("report_key") or "attendance_report").strip()
+        if report_key not in REPORT_COLUMN_CATALOG:
+            raise ValidationError({"report_key": f"Unsupported report_key '{report_key}'."})
+
+        raw_role_ids = request.data.get("role_ids")
+        if not isinstance(raw_role_ids, list) or len(raw_role_ids) == 0:
+            raise ValidationError({"role_ids": "role_ids must be a non-empty list."})
+        parsed_role_ids = []
+        for rid in raw_role_ids:
+            try:
+                parsed_role_ids.append(int(rid))
+            except (TypeError, ValueError):
+                raise ValidationError({"role_ids": f"Invalid role id: {rid}"})
+        unique_role_ids = list(dict.fromkeys(parsed_role_ids))
+
+        target_roles = list(queryset.filter(id__in=unique_role_ids))
+        found_ids = {r.id for r in target_roles}
+        missing_ids = [rid for rid in unique_role_ids if rid not in found_ids]
+        if missing_ids:
+            raise ValidationError(
+                {"role_ids": f"Invalid or unauthorized role_ids: {missing_ids}"}
+            )
+
+        has_enabled = "enabled" in request.data and request.data.get("enabled") is not None
+        has_columns = "columns" in request.data and request.data.get("columns") is not None
+        if not has_enabled and not has_columns:
+            raise ValidationError({"detail": "Provide 'enabled' or 'columns'."})
+
+        parsed_enabled = self._coerce_bool(request.data.get("enabled")) if has_enabled else None
+        valid_keys = {c["key"] for c in REPORT_COLUMN_CATALOG[report_key]}
+        parsed_columns = (
+            self._normalize_columns(request.data.get("columns"), valid_keys)
+            if has_columns
+            else None
+        )
+
+        with transaction.atomic():
+            existing_map = {
+                cfg.role_id: cfg
+                for cfg in RoleReportColumnConfig.objects.filter(
+                    role_id__in=found_ids,
+                    report_key=report_key,
+                )
+            }
+            for role in target_roles:
+                existing_cfg = existing_map.get(role.id)
+                eff_enabled = (
+                    parsed_enabled
+                    if has_enabled
+                    else (bool(existing_cfg.enabled) if existing_cfg else True)
+                )
+                eff_columns = (
+                    dict(parsed_columns)
+                    if has_columns
+                    else (dict(existing_cfg.columns or {}) if existing_cfg else {})
+                )
+                _upsert_role_report_column_config(
+                    role,
+                    report_key,
+                    eff_enabled,
+                    eff_columns,
+                    user,
+                )
+                if role.location_id is None:
+                    local_roles = Role.objects.filter(
+                        name__iexact=role.name,
+                        location__isnull=False,
+                    ).exclude(id=role.id)
+                    for local_role in local_roles:
+                        _upsert_role_report_column_config(
+                            local_role,
+                            report_key,
+                            eff_enabled,
+                            eff_columns,
+                            user,
+                        )
+
+        return Response(
+            _serialize_report_column_roles(queryset, report_key),
+            status=status.HTTP_200_OK,
+        )
