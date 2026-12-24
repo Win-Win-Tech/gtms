@@ -173,13 +173,43 @@ WSGI_APPLICATION = 'patrol_backend.wsgi.application'
 #     }
 # }
 
+# DATABASES = {
+#     'default': {
+#         'ENGINE': 'dj_db_conn_pool.backends.mysql',  # Use connection pool backend
+#         'NAME': 'u547203012_gmsdb',
+#         'USER': 'u547203012_gmsusr',
+#         'PASSWORD': 'Dob@29061983',
+#         'HOST': '193.203.184.6',
+#         'PORT': '3306',
+#         'OPTIONS': {
+#             'init_command': "SET sql_mode='STRICT_TRANS_TABLES'",
+#             'connect_timeout': 20,
+#             'read_timeout': 30,
+#             'write_timeout': 30,
+#             'charset': 'utf8mb4',
+#         },
+#         # Connection pool settings (SQLAlchemy via dj_db_conn_pool).
+#         # Keys must be UPPERCASE names that lower-case to QueuePool args:
+#         # pool_size, max_overflow, recycle, pre_ping, timeout, echo.
+#         # NOTE: "POOL_RECYCLE" is NOT valid and is silently ignored (defaults to 900s).
+#         'POOL_OPTIONS': {
+#             'POOL_SIZE': 5,
+#             'MAX_OVERFLOW': 10,
+#             'RECYCLE': int(os.environ.get("DB_POOL_RECYCLE", "280")),
+#             'PRE_PING': True,
+#             'TIMEOUT': 30,
+#         },
+#     }
+# }
+
 DATABASES = {
     'default': {
         'ENGINE': 'dj_db_conn_pool.backends.mysql',  # Use connection pool backend
-        'NAME': 'u547203012_gmsdb',
-        'USER': 'u547203012_gmsusr',
-        'PASSWORD': 'Dob@29061983',
-        'HOST': '193.203.184.6',
+        'NAME': 'smartpatrol',
+        'USER': 'dbadmin',
+        'PASSWORD': 'Yayaya#143',
+        # 'HOST': '147.93.27.224',  #dev
+        'HOST': '127.0.0.1',  #live server
         'PORT': '3306',
         'OPTIONS': {
             'init_command': "SET sql_mode='STRICT_TRANS_TABLES'",
