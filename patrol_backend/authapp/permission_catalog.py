@@ -1012,6 +1012,57 @@ def has_detailed_permission(user, page, tab=None, nested_tab=None, action=None):
     return True
 
 
+def actor_can_use_dashboard_ops(user, *, tab=None, nested_tab=None, action=None):
+    """
+    Dashboard ops APIs historically allowed only admin/SO/FO/superuser.
+
+    Custom roles are allowed when Role Management grants Dashboard and, when
+    requested, the matching tab/action. Legacy admin/SO/FO stay allowed.
+    """
+    if not user or not getattr(user, "is_authenticated", False):
+        return False
+    if is_super_admin_user(user):
+        return True
+
+    role_name = (getattr(user, "role", None) or "").strip().lower()
+    is_sub = is_sub_super_admin_role(role_name)
+
+    from authapp.views import resolve_role_for_user
+
+    role_obj = resolve_role_for_user(user)
+
+    if is_detailed_mode(role_obj):
+        return has_detailed_permission(
+            user, "Dashboard", tab=tab, nested_tab=nested_tab, action=action
+        )
+
+    if is_sub:
+        if action:
+            kind = _ACTION_KIND_MAP.get(("Dashboard", tab, nested_tab, action), "edit")
+            return kind == "view"
+        return True
+
+    if role_name in ("admin", "so", "fo"):
+        return True
+
+    if not role_obj or not role_obj.is_allow_webapp:
+        return False
+    if "Dashboard" not in (role_obj.pages or []):
+        return False
+
+    # Legacy custom roles: bulk/weekoff/location tabs historically required edit.
+    if nested_tab in ("bulk_attendance_entry", "weekoffs") or tab == "monthly_location":
+        if action:
+            kind = _ACTION_KIND_MAP.get(("Dashboard", tab, nested_tab, action), "edit")
+            return _action_allowed_by_flags(kind, role_obj.is_allow_edit, role_obj.is_allow_create)
+        return bool(role_obj.is_allow_edit)
+
+    if action:
+        kind = _ACTION_KIND_MAP.get(("Dashboard", tab, nested_tab, action), "view")
+        return _action_allowed_by_flags(kind, role_obj.is_allow_edit, role_obj.is_allow_create)
+    return True
+
+
 def require_detailed_permission(request, page, tab=None, nested_tab=None, action=None):
     """Raise PermissionDenied only when the user's role fails a detailed-mode check."""
     user = getattr(request, "user", None)

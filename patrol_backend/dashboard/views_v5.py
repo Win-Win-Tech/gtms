@@ -1498,6 +1498,12 @@ class AttendanceCheckinViewSetV5(viewsets.GenericViewSet):
     @action(detail=False, methods=["get"], url_path="v5/bulk-entry-candidates")
     def bulk_entry_candidates_v5(self, request):
         try:
+            require_detailed_permission(
+                request,
+                "Dashboard",
+                tab="attendance_report",
+                nested_tab="bulk_attendance_entry",
+            )
             site_scope_internal_kwargs(request)
             response = self._live().bulk_entry_candidates_v2(request)
             if response.status_code != status.HTTP_200_OK:

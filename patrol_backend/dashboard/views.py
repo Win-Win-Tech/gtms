@@ -796,15 +796,16 @@ class AttendanceCheckinViewSet(viewsets.ModelViewSet):
 
     def _resolve_scope_location_id(self, request):
         """
-        Resolve location scope based on actor role.
+        Resolve location scope based on actor role and Role Management access.
         - superuser: can pass location_id, fallback to actor.location_id
-        - admin/so/fo: locked to actor.location_id
+        - admin/so/fo and custom roles with Dashboard access: locked to actor.location_id
         """
+        from authapp.permission_catalog import actor_can_use_dashboard_ops, is_super_admin_user
+
         actor = request.user
         requested_location_id = request.query_params.get("location_id") or request.data.get("location_id")
-        actor_role = (getattr(actor, "role", "") or "").strip().lower()
 
-        if getattr(actor, "is_superuser", False):
+        if is_super_admin_user(actor):
             scoped_location_id = requested_location_id or getattr(actor, "location_id", None)
             if not scoped_location_id:
                 return None, Response(
@@ -813,9 +814,9 @@ class AttendanceCheckinViewSet(viewsets.ModelViewSet):
                 )
             return str(scoped_location_id), None
 
-        if actor_role not in {"admin", "so", "fo"}:
+        if not actor_can_use_dashboard_ops(actor):
             return None, Response(
-                {"error": "Only admin/SO/FO/superuser can access this API"},
+                {"error": "You do not have permission to access this API"},
                 status=status.HTTP_403_FORBIDDEN,
             )
 
@@ -3110,10 +3111,16 @@ class AttendanceCheckinViewSet(viewsets.ModelViewSet):
         """
         actor = request.user
         actor_role = getattr(actor, "role", None)
-        allowed_roles = {"admin", "so", "fo"}
-        if not (getattr(actor, "is_superuser", False) or actor_role in allowed_roles):
+        from authapp.permission_catalog import actor_can_use_dashboard_ops
+
+        if not actor_can_use_dashboard_ops(
+            actor,
+            tab="attendance_report",
+            nested_tab="attendance_report",
+            action="mark_checkout",
+        ):
             return Response(
-                {"error": "Only admin/SO/FO can force checkout"},
+                {"error": "You do not have permission to force checkout"},
                 status=status.HTTP_403_FORBIDDEN,
             )
 
@@ -3363,9 +3370,18 @@ class AttendanceCheckinViewSet(viewsets.ModelViewSet):
         """
         actor = request.user
         actor_role = getattr(actor, "role", None)
-        allowed_roles = {"admin", "so", "fo"}
-        if not (getattr(actor, "is_superuser", False) or actor_role in allowed_roles):
-            return Response({"error": "Only admin/SO/FO can edit boundaries"}, status=status.HTTP_403_FORBIDDEN)
+        from authapp.permission_catalog import actor_can_use_dashboard_ops
+
+        if not actor_can_use_dashboard_ops(
+            actor,
+            tab="attendance_report",
+            nested_tab="attendance_report",
+            action="edit_boundary",
+        ):
+            return Response(
+                {"error": "You do not have permission to edit attendance boundaries"},
+                status=status.HTTP_403_FORBIDDEN,
+            )
 
         serializer = AttendanceBoundaryEditSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
@@ -4255,6 +4271,18 @@ class AttendanceCheckinViewSet(viewsets.ModelViewSet):
         1) no_shift
         2) shift_no_checkin
         """
+        from authapp.permission_catalog import actor_can_use_dashboard_ops
+
+        if not actor_can_use_dashboard_ops(
+            request.user,
+            tab="attendance_report",
+            nested_tab="bulk_attendance_entry",
+        ):
+            return Response(
+                {"error": "You do not have permission to view bulk attendance candidates"},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
         scoped_location_id, error_response = self._resolve_scope_location_id(request)
         if error_response:
             return error_response
@@ -4384,6 +4412,18 @@ class AttendanceCheckinViewSet(viewsets.ModelViewSet):
         MODERN V2: List attendance exception candidates for selected date and scoped location.
         Uses single-query pre-fetching for CheckInLogs to support 10,000+ users.
         """
+        from authapp.permission_catalog import actor_can_use_dashboard_ops
+
+        if not actor_can_use_dashboard_ops(
+            request.user,
+            tab="attendance_report",
+            nested_tab="bulk_attendance_entry",
+        ):
+            return Response(
+                {"error": "You do not have permission to view bulk attendance candidates"},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
         scoped_location_id, error_response = self._resolve_scope_location_id(request)
         if error_response:
             return error_response
@@ -4532,6 +4572,19 @@ class AttendanceCheckinViewSet(viewsets.ModelViewSet):
         - create checkout log
         - refresh master attendance summary
         """
+        from authapp.permission_catalog import actor_can_use_dashboard_ops
+
+        if not actor_can_use_dashboard_ops(
+            request.user,
+            tab="attendance_report",
+            nested_tab="bulk_attendance_entry",
+            action="assign_shift",
+        ):
+            return Response(
+                {"error": "You do not have permission to add bulk attendance"},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
         scoped_location_id, error_response = self._resolve_scope_location_id(request)
         if error_response:
             return error_response
@@ -4913,6 +4966,19 @@ class AttendanceCheckinViewSet(viewsets.ModelViewSet):
         """
         Mark selected users as weekoff (W) for selected date + scoped location.
         """
+        from authapp.permission_catalog import actor_can_use_dashboard_ops
+
+        if not actor_can_use_dashboard_ops(
+            request.user,
+            tab="attendance_report",
+            nested_tab="bulk_attendance_entry",
+            action="mark_weekoff",
+        ):
+            return Response(
+                {"error": "You do not have permission to mark bulk weekoff"},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
         scoped_location_id, error_response = self._resolve_scope_location_id(request)
         if error_response:
             return error_response
@@ -5532,6 +5598,21 @@ class AttendanceCheckinViewSet(viewsets.ModelViewSet):
           - shift_id: optional (required for weekoff->present rows)
           - cells: [ { "user_id": "<uuid>", "date": "YYYY-MM-DD", "from_status": "W|OW|LD|M|P|''" }, ... ]
         """
+        from authapp.permission_catalog import actor_can_use_dashboard_ops
+
+        action_type = (request.data.get("action") or "").strip().lower()
+        monthly_action = action_type if action_type in ("mark_present", "mark_weekoff", "mark_empty") else None
+        if not actor_can_use_dashboard_ops(
+            request.user,
+            tab="monthly_attendance",
+            nested_tab="attendance_summary",
+            action=monthly_action,
+        ):
+            return Response(
+                {"error": "You do not have permission to correct monthly attendance"},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
         scoped_location_id, error_response = self._resolve_scope_location_id(request)
         if error_response:
             return error_response
@@ -9204,11 +9285,12 @@ def _weekoff_resolve_location_id(request):
     """
     Same scope rules as AttendanceCheckinViewSet._resolve_scope_location_id.
     """
+    from authapp.permission_catalog import actor_can_use_dashboard_ops, is_super_admin_user
+
     actor = request.user
     requested_location_id = _weekoff_location_param(request)
-    actor_role = (getattr(actor, "role", "") or "").strip().lower()
 
-    if getattr(actor, "is_superuser", False):
+    if is_super_admin_user(actor):
         scoped_location_id = requested_location_id or getattr(actor, "location_id", None)
         if not scoped_location_id:
             return None, Response(
@@ -9217,9 +9299,11 @@ def _weekoff_resolve_location_id(request):
             )
         return str(scoped_location_id), None
 
-    if actor_role not in {"admin", "so", "fo"}:
+    if not actor_can_use_dashboard_ops(
+        actor, tab="monthly_attendance", nested_tab="weekoffs"
+    ):
         return None, Response(
-            {"error": "Only admin/SO/FO/superuser can access this API"},
+            {"error": "You do not have permission to access this API"},
             status=status.HTTP_403_FORBIDDEN,
         )
 
