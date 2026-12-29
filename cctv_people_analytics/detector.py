@@ -26,6 +26,7 @@ class PersonDetector:
         self.tracker = IouTracker()
         self.model = None
         self.latest_frame: np.ndarray | None = None
+        self.last_frame_at = 0.0
         self.frame_lock = threading.Lock()
         self.ffmpeg_proc: subprocess.Popen | None = None
         self.latest: dict[str, Any] = {
@@ -83,6 +84,9 @@ class PersonDetector:
 
     def _start_ffmpeg_reader(self) -> None:
         self._stop_ffmpeg_reader()
+        with self.frame_lock:
+            self.latest_frame = None
+            self.last_frame_at = 0.0
         width, height = self._frame_size()
         url = f"rtsp://127.0.0.1:{config.MTX_RTSP_PORT}/{config.STREAM_PATH}"
         self.ffmpeg_proc = subprocess.Popen(
@@ -133,6 +137,7 @@ class PersonDetector:
             frame = np.frombuffer(buf, dtype=np.uint8).reshape((height, width, 3)).copy()
             with self.frame_lock:
                 self.latest_frame = frame
+                self.last_frame_at = time.monotonic()
 
     def _draw(self, frame: np.ndarray, people: list[dict]) -> np.ndarray:
         annotated = frame.copy()
@@ -207,9 +212,12 @@ class PersonDetector:
                     raise RuntimeError("AI frame reader stopped")
                 with self.frame_lock:
                     frame = None if self.latest_frame is None else self.latest_frame.copy()
+                    frame_age = time.monotonic() - self.last_frame_at if self.last_frame_at else None
                 if frame is None:
                     time.sleep(0.2)
                     continue
+                if frame_age is not None and frame_age > 5:
+                    raise RuntimeError("AI frame reader stalled")
 
                 people = self._detect(frame)
                 annotated = self._draw(frame, people)
