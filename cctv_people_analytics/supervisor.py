@@ -58,6 +58,11 @@ def snapshot_state() -> dict[str, Any]:
         data = dict(STATE)
     data["hls_url"] = f"http://127.0.0.1:{config.MTX_HLS_PORT}/{config.STREAM_PATH}/index.m3u8"
     data["whep_url"] = f"http://127.0.0.1:{config.MTX_WEBRTC_PORT}/{config.STREAM_PATH}/whep"
+    if not child_running("mediamtx") or not child_running("ffmpeg"):
+        data["connection_status"] = "offline"
+        data["stream_status"] = "offline"
+        if not data.get("last_error"):
+            data["last_error"] = "Camera stream process is not running"
     return data
 
 
@@ -159,11 +164,16 @@ def start_ffmpeg() -> subprocess.Popen:
     return proc
 
 
+def _http_get(url: str, timeout: float = 2.0) -> bytes:
+    req = urllib.request.Request(url, method="GET")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read()
+
+
 def mtx_path_ready() -> bool:
     url = f"http://127.0.0.1:{config.MTX_API_PORT}/v3/paths/get/{config.STREAM_PATH}"
     try:
-        with urllib.request.urlopen(url, timeout=2) as resp:
-            payload = json.loads(resp.read().decode("utf-8"))
+        payload = json.loads(_http_get(url).decode("utf-8"))
         return bool(payload.get("ready") or payload.get("sourceReady") or payload.get("bytesReceived"))
     except Exception:
         return False
@@ -172,11 +182,15 @@ def mtx_path_ready() -> bool:
 def hls_ready() -> bool:
     url = f"http://127.0.0.1:{config.MTX_HLS_PORT}/{config.STREAM_PATH}/index.m3u8"
     try:
-        with urllib.request.urlopen(url, timeout=2) as resp:
-            body = resp.read().decode("utf-8", errors="replace")
+        body = _http_get(url).decode("utf-8", errors="replace")
         return "#EXTM3U" in body
     except Exception:
         return False
+
+
+def child_running(name: str) -> bool:
+    proc = CHILDREN.get(name)
+    return proc is not None and proc.poll() is None
 
 
 def last_ffmpeg_error() -> str:
@@ -192,48 +206,71 @@ def last_ffmpeg_error() -> str:
     return redact_text("\n".join(lines[-20:])).strip()
 
 
+def stop_child(name: str) -> None:
+    proc = CHILDREN.get(name)
+    if proc is None or proc.poll() is not None:
+        return
+    proc.terminate()
+    try:
+        proc.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+
+
 def monitor_loop() -> None:
     backoff = 2.0
+    not_ready_since: float | None = None
     while not STOP.is_set():
-        mtx = CHILDREN.get("mediamtx")
-        ff = CHILDREN.get("ffmpeg")
-
-        if mtx is None or mtx.poll() is not None:
-            update_state(connection_status="offline", stream_status="offline", last_error="MediaMTX is not running")
-            try:
+        try:
+            if not child_running("mediamtx"):
+                update_state(connection_status="offline", stream_status="offline", last_error="MediaMTX is not running")
+                log("MediaMTX is not running; restarting")
+                stop_child("ffmpeg")
                 start_mediamtx()
                 with STATE_LOCK:
                     STATE["mediamtx_restarts"] += 1
                 time.sleep(1)
-            except Exception as exc:
-                update_state(last_error=redact_text(str(exc)))
-                time.sleep(backoff)
-                continue
-
-        if ff is None or ff.poll() is not None:
-            err = last_ffmpeg_error() or "FFmpeg publisher stopped"
-            update_state(connection_status="reconnecting", stream_status="offline", last_error=err)
-            log(f"FFmpeg not running; reconnecting. {err[-240:]}")
-            try:
                 start_ffmpeg()
                 with STATE_LOCK:
                     STATE["ffmpeg_restarts"] += 1
-            except Exception as exc:
-                update_state(last_error=redact_text(str(exc)))
-            time.sleep(backoff)
-            backoff = min(backoff * 1.5, 15)
-            continue
+                not_ready_since = time.monotonic()
+                time.sleep(backoff)
+                backoff = min(backoff * 1.5, 15)
+                continue
 
-        if hls_ready() or mtx_path_ready():
-            update_state(
-                connection_status="online",
-                stream_status="online",
-                last_error="",
-                last_ok_at=datetime.now(timezone.utc).isoformat(),
-            )
-            backoff = 2.0
-        else:
-            update_state(connection_status="connecting", stream_status="connecting")
+            if not child_running("ffmpeg"):
+                err = last_ffmpeg_error() or "FFmpeg publisher stopped"
+                update_state(connection_status="reconnecting", stream_status="offline", last_error=err)
+                log(f"FFmpeg not running; reconnecting. {err[-240:]}")
+                start_ffmpeg()
+                with STATE_LOCK:
+                    STATE["ffmpeg_restarts"] += 1
+                not_ready_since = time.monotonic()
+                time.sleep(backoff)
+                backoff = min(backoff * 1.5, 15)
+                continue
+
+            if hls_ready() or mtx_path_ready():
+                update_state(
+                    connection_status="online",
+                    stream_status="online",
+                    last_error="",
+                    last_ok_at=datetime.now(timezone.utc).isoformat(),
+                )
+                backoff = 2.0
+                not_ready_since = None
+            else:
+                update_state(connection_status="connecting", stream_status="connecting")
+                if not_ready_since is None:
+                    not_ready_since = time.monotonic()
+                elif time.monotonic() - not_ready_since >= 10:
+                    log("Camera stream stayed unready; restarting publisher")
+                    stop_child("ffmpeg")
+                    not_ready_since = time.monotonic()
+        except Exception as exc:
+            update_state(connection_status="reconnecting", stream_status="offline", last_error=redact_text(str(exc)))
+            log(f"Monitor recovered from error: {redact_text(str(exc))}")
+            time.sleep(backoff)
         time.sleep(2)
 
 

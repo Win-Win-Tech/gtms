@@ -27,6 +27,8 @@ cd cctv_people_analytics
 python3 -m venv .venv
 .venv/bin/pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
 .venv/bin/pip install -r requirements.txt
+# Windows also needs the tzdata package for Asia/Kolkata timestamps.
+# .venv\Scripts\python -m pip install tzdata
 # If yolov8n.onnx is missing:
 # .venv/bin/python -c "from ultralytics import YOLO; YOLO('yolov8n.pt').export(format='onnx', imgsz=320)"
 cp .env.example .env
