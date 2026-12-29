@@ -1,0 +1,159 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Camera-2 live preview</title>
+  <style>
+    :root { color-scheme: dark; }
+    body { margin: 0; font-family: sans-serif; background: #111; color: #eee; }
+    header { padding: 16px 20px; background: #1c1c1c; display: flex; gap: 16px; align-items: center; flex-wrap: wrap; }
+    h1 { font-size: 18px; margin: 0; }
+    .badge { padding: 4px 10px; border-radius: 999px; font-size: 13px; }
+    .online { background: #14532d; }
+    .offline { background: #7f1d1d; }
+    .warn { background: #78350f; }
+    main { padding: 16px 20px 32px; }
+    video { width: min(1100px, 100%); background: #000; border-radius: 8px; }
+    button { background: #2563eb; color: white; border: 0; border-radius: 6px; padding: 8px 12px; cursor: pointer; }
+    pre { white-space: pre-wrap; background: #1c1c1c; padding: 12px; border-radius: 8px; }
+    .muted { color: #aaa; font-size: 13px; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Camera-2 isolated live preview</h1>
+    <span id="status" class="badge warn">Checking</span>
+    <button id="playBtn" type="button">Play</button>
+    <button id="reconnectBtn" type="button">Reconnect</button>
+  </header>
+  <main>
+    <p class="muted">This page is a temporary test view. It does not use the existing GTMS frontend. The RTSP URL stays on the server.</p>
+    <video id="player" controls autoplay muted playsinline></video>
+    <h2>Connection status</h2>
+    <pre id="details">Loading…</pre>
+  </main>
+  <script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js"></script>
+  <script>
+    const params = new URLSearchParams(location.search);
+    const token = params.get("token") || "";
+    const video = document.getElementById("player");
+    const statusEl = document.getElementById("status");
+    const detailsEl = document.getElementById("details");
+    let hls = null;
+    let pc = null;
+
+    function authHeaders() {
+      return { "Authorization": "Bearer " + token };
+    }
+
+    async function loadStatus() {
+      const res = await fetch("/api/status", { headers: authHeaders() });
+      if (!res.ok) {
+        throw new Error("Status request failed: HTTP " + res.status);
+      }
+      return res.json();
+    }
+
+    function setBadge(state) {
+      statusEl.className = "badge " + (state === "online" ? "online" : state === "offline" ? "offline" : "warn");
+      statusEl.textContent = state;
+    }
+
+    async function playWebRtc(whepUrl) {
+      pc = new RTCPeerConnection();
+      pc.addTransceiver("video", { direction: "recvonly" });
+      pc.ontrack = (event) => { video.srcObject = event.streams[0]; };
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      const res = await fetch(whepUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/sdp" },
+        body: offer.sdp,
+      });
+      if (!res.ok) {
+        throw new Error("WebRTC failed: HTTP " + res.status);
+      }
+      const answer = await res.text();
+      await pc.setRemoteDescription({ type: "answer", sdp: answer });
+    }
+
+    function playHls(hlsUrl) {
+      if (window.Hls && Hls.isSupported()) {
+        hls = new Hls({ liveDurationInfinity: true });
+        hls.loadSource(hlsUrl);
+        hls.attachMedia(video);
+        hls.on(Hls.Events.MANIFEST_PARSED, () => video.play().catch(() => {}));
+        return;
+      }
+      if (video.canPlayType("application/vnd.apple.mpegurl")) {
+        video.src = hlsUrl;
+        video.play().catch(() => {});
+        return;
+      }
+      throw new Error("This browser cannot play HLS or WebRTC.");
+    }
+
+    async function startPlayback() {
+      stopPlayback();
+      const status = await loadStatus();
+      detailsEl.textContent = JSON.stringify(status, null, 2);
+      setBadge(status.stream_status || "offline");
+      if (status.stream_status !== "online") {
+        throw new Error(status.last_error || "Camera stream is offline.");
+      }
+      try {
+        await playWebRtc(status.whep_url);
+        detailsEl.textContent = JSON.stringify({ ...status, playback: "webrtc" }, null, 2);
+      } catch (webrtcError) {
+        playHls(status.hls_url);
+        detailsEl.textContent = JSON.stringify({
+          ...status,
+          playback: "hls",
+          webrtc_error: String(webrtcError),
+        }, null, 2);
+      }
+    }
+
+    function stopPlayback() {
+      if (hls) { hls.destroy(); hls = null; }
+      if (pc) { pc.close(); pc = null; }
+      video.srcObject = null;
+      video.removeAttribute("src");
+    }
+
+    async function refreshStatus() {
+      try {
+        const status = await loadStatus();
+        setBadge(status.stream_status || "offline");
+        if (!video.srcObject && !video.src) {
+          detailsEl.textContent = JSON.stringify(status, null, 2);
+        }
+      } catch (err) {
+        setBadge("offline");
+        detailsEl.textContent = String(err);
+      }
+    }
+
+    document.getElementById("playBtn").onclick = () => startPlayback().catch((err) => {
+      setBadge("offline");
+      detailsEl.textContent = String(err);
+    });
+    document.getElementById("reconnectBtn").onclick = () => startPlayback().catch((err) => {
+      setBadge("offline");
+      detailsEl.textContent = String(err);
+    });
+
+    if (!token) {
+      setBadge("offline");
+      detailsEl.textContent = "Missing token. Open this page as /?token=YOUR_TOKEN";
+    } else {
+      startPlayback().catch((err) => {
+        setBadge("offline");
+        detailsEl.textContent = String(err);
+      });
+      setInterval(refreshStatus, 4000);
+    }
+  </script>
+</body>
+</html>
