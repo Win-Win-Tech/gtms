@@ -19,6 +19,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 import config
+from detector import PersonDetector
 from redact import public_rtsp_label, redact_text
 
 STATE_LOCK = threading.Lock()
@@ -39,6 +40,7 @@ STATE: dict[str, Any] = {
 
 STOP = threading.Event()
 CHILDREN: dict[str, subprocess.Popen] = {}
+DETECTOR = PersonDetector()
 
 
 def log(message: str) -> None:
@@ -133,7 +135,7 @@ def ffmpeg_command() -> list[str]:
         "-vf",
         f"scale={config.PREVIEW_WIDTH}:-2",
         "-r",
-        str(config.PREVIEW_FPS),
+        str(min(config.PREVIEW_FPS, 10)),
         "-g",
         str(config.PREVIEW_FPS),
         "-f",
@@ -274,6 +276,31 @@ class PreviewHandler(BaseHTTPRequestHandler):
             payload = json.dumps(snapshot_state()).encode("utf-8")
             self._send(200, payload, "application/json")
             return
+        if parsed.path == "/api/detections":
+            if not authorized(self):
+                self._send(401, b'{"error":"unauthorized"}', "application/json")
+                return
+            payload = json.dumps(DETECTOR.snapshot()).encode("utf-8")
+            self._send(200, payload, "application/json")
+            return
+        if parsed.path == "/api/overlay.mjpg":
+            if not authorized(self):
+                self._send(401, b"Unauthorized", "text/plain")
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            try:
+                while not STOP.is_set():
+                    frame = DETECTOR.overlay_bytes()
+                    if frame:
+                        self.wfile.write(b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" + frame + b"\r\n")
+                        self.wfile.flush()
+                    time.sleep(0.25)
+            except (BrokenPipeError, ConnectionResetError):
+                return
+            return
         if parsed.path == "/api/health":
             payload = json.dumps({"ok": True, "service": "cctv_people_analytics"}).encode("utf-8")
             self._send(200, payload, "application/json")
@@ -295,6 +322,7 @@ def acquire_lock() -> None:
 
 def shutdown(*_args: Any) -> None:
     STOP.set()
+    DETECTOR.stop.set()
     for name, proc in list(CHILDREN.items()):
         if proc.poll() is None:
             log(f"Stopping {name} pid={proc.pid}")
@@ -324,6 +352,11 @@ def main() -> None:
     start_mediamtx()
     time.sleep(1)
     start_ffmpeg()
+    for _ in range(20):
+        if hls_ready() or mtx_path_ready():
+            break
+        time.sleep(0.5)
+    DETECTOR.start()
 
     monitor = threading.Thread(target=monitor_loop, name="phase1-monitor", daemon=True)
     monitor.start()

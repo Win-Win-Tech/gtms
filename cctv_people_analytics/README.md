@@ -13,13 +13,25 @@ This folder does not change existing GTMS modules, APIs, database tables, or fro
 - Serve a token-protected preview page
 - Reconnect automatically if FFmpeg or the camera drops
 
+## Phase 2
+
+- YOLOv8n ONNX person-only detection on CPU
+- Configurable confidence threshold and 2-5 FPS inference
+- Overlay preview with bounding boxes, confidence, tracking ID, and visible count
+- Detection statistics API at `/api/detections`
+
 ## Run
 
 ```bash
 cd cctv_people_analytics
+python3 -m venv .venv
+.venv/bin/pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+.venv/bin/pip install -r requirements.txt
+# If yolov8n.onnx is missing:
+# .venv/bin/python -c "from ultralytics import YOLO; YOLO('yolov8n.pt').export(format='onnx', imgsz=320)"
 cp .env.example .env
 # edit .env with the real RTSP URL and a preview token
-python3 supervisor.py
+.venv/bin/python supervisor.py
 ```
 
 Open:

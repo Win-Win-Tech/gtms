@@ -1,0 +1,256 @@
+"""Phase 2 person detector. Reads the isolated local stream, not the camera URL."""
+
+from __future__ import annotations
+
+import subprocess
+import threading
+import time
+from datetime import datetime
+from typing import Any
+from zoneinfo import ZoneInfo
+
+import cv2
+import numpy as np
+
+import config
+from tracker import IouTracker
+
+IST = ZoneInfo("Asia/Kolkata")
+PERSON_CLASS_ID = 0
+
+
+class PersonDetector:
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.stop = threading.Event()
+        self.tracker = IouTracker()
+        self.model = None
+        self.latest_frame: np.ndarray | None = None
+        self.frame_lock = threading.Lock()
+        self.ffmpeg_proc: subprocess.Popen | None = None
+        self.latest: dict[str, Any] = {
+            "camera_name": config.CAMERA_NAME,
+            "detector_status": "starting",
+            "model": config.DETECT_MODEL,
+            "confidence_threshold": config.DETECT_CONFIDENCE,
+            "inference_fps_target": config.DETECT_FPS,
+            "inference_fps": 0.0,
+            "visible_people": 0,
+            "detection_events": 0,
+            "last_detection_at": None,
+            "people": [],
+            "last_error": "",
+        }
+        self.overlay_jpeg: bytes | None = None
+        self._fps_window: list[float] = []
+
+    def snapshot(self) -> dict[str, Any]:
+        with self.lock:
+            return dict(self.latest)
+
+    def overlay_bytes(self) -> bytes | None:
+        with self.lock:
+            return self.overlay_jpeg
+
+    def start(self) -> None:
+        thread = threading.Thread(target=self._run, name="person-detector", daemon=True)
+        thread.start()
+
+    def _load_model(self):
+        import torch
+        from ultralytics import YOLO
+
+        torch.set_num_threads(max(1, config.DETECT_THREADS))
+        model_path = config.ROOT / config.DETECT_MODEL
+        runtime_model = config.RUNTIME_DIR / config.DETECT_MODEL
+        config.RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+        if runtime_model.exists():
+            source = str(runtime_model)
+        elif model_path.exists():
+            source = str(model_path)
+        elif config.DETECT_MODEL.endswith(".onnx"):
+            pt_model = YOLO("yolov8n.pt")
+            pt_model.export(format="onnx", imgsz=config.DETECT_IMGSZ, simplify=True)
+            source = "yolov8n.onnx"
+        else:
+            source = config.DETECT_MODEL
+        self.model = YOLO(source)
+
+    def _frame_size(self) -> tuple[int, int]:
+        width = int(config.PREVIEW_WIDTH)
+        height = int(round(width * 9 / 16))
+        return width, height
+
+    def _start_ffmpeg_reader(self) -> None:
+        self._stop_ffmpeg_reader()
+        width, height = self._frame_size()
+        url = f"rtsp://127.0.0.1:{config.MTX_RTSP_PORT}/{config.STREAM_PATH}"
+        self.ffmpeg_proc = subprocess.Popen(
+            [
+                "ffmpeg",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-rtsp_transport",
+                "tcp",
+                "-i",
+                url,
+                "-an",
+                "-vf",
+                f"scale={width}:{height}",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "bgr24",
+                "-",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+        thread = threading.Thread(target=self._read_frames, name="ai-frame-reader", daemon=True)
+        thread.start()
+
+    def _stop_ffmpeg_reader(self) -> None:
+        proc = self.ffmpeg_proc
+        self.ffmpeg_proc = None
+        if proc and proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+
+    def _read_frames(self) -> None:
+        proc = self.ffmpeg_proc
+        if proc is None or proc.stdout is None:
+            return
+        width, height = self._frame_size()
+        frame_bytes = width * height * 3
+        while not self.stop.is_set() and proc.poll() is None:
+            buf = proc.stdout.read(frame_bytes)
+            if not buf or len(buf) < frame_bytes:
+                break
+            frame = np.frombuffer(buf, dtype=np.uint8).reshape((height, width, 3)).copy()
+            with self.frame_lock:
+                self.latest_frame = frame
+
+    def _draw(self, frame: np.ndarray, people: list[dict]) -> np.ndarray:
+        annotated = frame.copy()
+        for person in people:
+            x1, y1, x2, y2 = [int(v) for v in person["box"]]
+            label = f"ID {person['track_id']} {person['confidence']:.2f}"
+            cv2.rectangle(annotated, (x1, y1), (x2, y2), (0, 220, 80), 2)
+            cv2.putText(
+                annotated,
+                label,
+                (x1, max(20, y1 - 8)),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.6,
+                (0, 220, 80),
+                2,
+                cv2.LINE_AA,
+            )
+        stamp = datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST")
+        cv2.putText(
+            annotated,
+            f"{config.CAMERA_NAME}  people={len(people)}  {stamp}",
+            (12, 28),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.7,
+            (255, 255, 255),
+            2,
+            cv2.LINE_AA,
+        )
+        return annotated
+
+    def _detect(self, frame: np.ndarray) -> list[dict]:
+        results = self.model.predict(
+            frame,
+            conf=config.DETECT_CONFIDENCE,
+            classes=[PERSON_CLASS_ID],
+            verbose=False,
+            device="cpu",
+            imgsz=config.DETECT_IMGSZ,
+        )
+        people: list[dict] = []
+        if results:
+            boxes = results[0].boxes
+            if boxes is not None:
+                for box in boxes:
+                    cls_id = int(box.cls[0]) if box.cls is not None else -1
+                    if cls_id != PERSON_CLASS_ID:
+                        continue
+                    xyxy = box.xyxy[0].tolist()
+                    people.append(
+                        {
+                            "box": (float(xyxy[0]), float(xyxy[1]), float(xyxy[2]), float(xyxy[3])),
+                            "confidence": float(box.conf[0]),
+                        }
+                    )
+        return self.tracker.update(people)
+
+    def _run(self) -> None:
+        try:
+            self._load_model()
+        except Exception as exc:
+            with self.lock:
+                self.latest["detector_status"] = "error"
+                self.latest["last_error"] = str(exc)
+            return
+
+        interval = 1.0 / max(1, config.DETECT_FPS)
+        self._start_ffmpeg_reader()
+        while not self.stop.is_set():
+            started = time.monotonic()
+            try:
+                if self.ffmpeg_proc is None or self.ffmpeg_proc.poll() is not None:
+                    raise RuntimeError("AI frame reader stopped")
+                with self.frame_lock:
+                    frame = None if self.latest_frame is None else self.latest_frame.copy()
+                if frame is None:
+                    time.sleep(0.2)
+                    continue
+
+                people = self._detect(frame)
+                annotated = self._draw(frame, people)
+                ok_jpg, encoded = cv2.imencode(".jpg", annotated, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
+                now = datetime.now(IST).isoformat()
+                elapsed = max(0.001, time.monotonic() - started)
+                self._fps_window.append(1.0 / elapsed)
+                self._fps_window = self._fps_window[-20:]
+                with self.lock:
+                    self.latest.update(
+                        {
+                            "detector_status": "running",
+                            "visible_people": len(people),
+                            "people": [
+                                {
+                                    "track_id": p["track_id"],
+                                    "confidence": round(p["confidence"], 3),
+                                    "box": [round(v, 1) for v in p["box"]],
+                                }
+                                for p in people
+                            ],
+                            "inference_fps": round(sum(self._fps_window) / len(self._fps_window), 2),
+                            "last_error": "",
+                            "updated_at": now,
+                        }
+                    )
+                    if people:
+                        self.latest["detection_events"] = int(self.latest["detection_events"]) + len(people)
+                        self.latest["last_detection_at"] = now
+                    if ok_jpg:
+                        self.overlay_jpeg = encoded.tobytes()
+            except Exception as exc:
+                with self.lock:
+                    self.latest["detector_status"] = "reconnecting"
+                    self.latest["last_error"] = str(exc)
+                self._start_ffmpeg_reader()
+                time.sleep(2)
+                continue
+
+            sleep_for = interval - (time.monotonic() - started)
+            if sleep_for > 0:
+                time.sleep(sleep_for)
+
+        self._stop_ffmpeg_reader()

@@ -1,0 +1,6 @@
+ultralytics
+opencv-python-headless
+torch
+torchvision
+onnx
+onnxruntime

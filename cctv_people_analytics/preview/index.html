@@ -14,7 +14,10 @@
     .offline { background: #7f1d1d; }
     .warn { background: #78350f; }
     main { padding: 16px 20px 32px; }
-    video { width: min(1100px, 100%); background: #000; border-radius: 8px; }
+    video, img.overlay { width: min(1100px, 100%); background: #000; border-radius: 8px; display: block; }
+    video[hidden], img.overlay[hidden] { display: none !important; }
+    .row { display: flex; gap: 16px; flex-wrap: wrap; margin: 12px 0; }
+    .card { background: #1c1c1c; padding: 12px 14px; border-radius: 8px; min-width: 160px; }
     button { background: #2563eb; color: white; border: 0; border-radius: 6px; padding: 8px 12px; cursor: pointer; }
     pre { white-space: pre-wrap; background: #1c1c1c; padding: 12px; border-radius: 8px; }
     .muted { color: #aaa; font-size: 13px; }
@@ -26,10 +29,20 @@
     <span id="status" class="badge warn">Checking</span>
     <button id="playBtn" type="button">Play</button>
     <button id="reconnectBtn" type="button">Reconnect</button>
+    <button id="overlayBtn" type="button">Show AI overlay</button>
   </header>
   <main>
     <p class="muted">This page is a temporary test view. It does not use the existing GTMS frontend. The RTSP URL stays on the server.</p>
+    <div class="row">
+      <div class="card">Visible people<br><strong id="visibleCount">-</strong></div>
+      <div class="card">Detection events<br><strong id="eventCount">-</strong></div>
+      <div class="card">Inference FPS<br><strong id="inferFps">-</strong></div>
+      <div class="card">Detector<br><strong id="detectorState">-</strong></div>
+    </div>
     <video id="player" controls autoplay muted playsinline></video>
+    <img id="overlay" class="overlay" alt="AI detection overlay" hidden />
+    <h2>Current detections</h2>
+    <pre id="detections">Waiting for detector…</pre>
     <h2>Connection status</h2>
     <pre id="details">Loading…</pre>
   </main>
@@ -40,8 +53,11 @@
     const video = document.getElementById("player");
     const statusEl = document.getElementById("status");
     const detailsEl = document.getElementById("details");
+    const overlayEl = document.getElementById("overlay");
+    const detectionsEl = document.getElementById("detections");
     let hls = null;
     let pc = null;
+    let overlayOn = false;
 
     function authHeaders() {
       return { "Authorization": "Bearer " + token };
@@ -122,16 +138,52 @@
       video.removeAttribute("src");
     }
 
+    async function loadDetections() {
+      const res = await fetch("/api/detections", { headers: authHeaders() });
+      if (!res.ok) {
+        throw new Error("Detection request failed: HTTP " + res.status);
+      }
+      return res.json();
+    }
+
+    function renderDetections(data) {
+      document.getElementById("visibleCount").textContent = data.visible_people ?? "-";
+      document.getElementById("eventCount").textContent = data.detection_events ?? "-";
+      document.getElementById("inferFps").textContent = data.inference_fps ?? "-";
+      document.getElementById("detectorState").textContent = data.detector_status ?? "-";
+      detectionsEl.textContent = JSON.stringify(data, null, 2);
+    }
+
     async function refreshStatus() {
       try {
         const status = await loadStatus();
         setBadge(status.stream_status || "offline");
-        if (!video.srcObject && !video.src) {
+        if (!video.srcObject && !video.src && !overlayOn) {
           detailsEl.textContent = JSON.stringify(status, null, 2);
         }
+        renderDetections(await loadDetections());
       } catch (err) {
         setBadge("offline");
         detailsEl.textContent = String(err);
+      }
+    }
+
+    function setOverlay(enabled) {
+      overlayOn = enabled;
+      document.getElementById("overlayBtn").textContent = enabled ? "Show live stream" : "Show AI overlay";
+      if (enabled) {
+        stopPlayback();
+        video.hidden = true;
+        overlayEl.hidden = false;
+        overlayEl.src = "/api/overlay.mjpg?token=" + encodeURIComponent(token) + "&ts=" + Date.now();
+      } else {
+        overlayEl.hidden = true;
+        overlayEl.removeAttribute("src");
+        video.hidden = false;
+        startPlayback().catch((err) => {
+          setBadge("offline");
+          detailsEl.textContent = String(err);
+        });
       }
     }
 
@@ -139,10 +191,17 @@
       setBadge("offline");
       detailsEl.textContent = String(err);
     });
-    document.getElementById("reconnectBtn").onclick = () => startPlayback().catch((err) => {
-      setBadge("offline");
-      detailsEl.textContent = String(err);
-    });
+    document.getElementById("reconnectBtn").onclick = () => {
+      if (overlayOn) {
+        overlayEl.src = "/api/overlay.mjpg?token=" + encodeURIComponent(token) + "&ts=" + Date.now();
+        return;
+      }
+      startPlayback().catch((err) => {
+        setBadge("offline");
+        detailsEl.textContent = String(err);
+      });
+    };
+    document.getElementById("overlayBtn").onclick = () => setOverlay(!overlayOn);
 
     if (!token) {
       setBadge("offline");
