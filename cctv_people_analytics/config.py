@@ -46,7 +46,18 @@ PREVIEW_WIDTH = _int("CCTV_PREVIEW_WIDTH", 1280)
 PREVIEW_FPS = _int("CCTV_PREVIEW_FPS", 15)
 
 DETECT_MODEL = os.environ.get("CCTV_DETECT_MODEL", "yolov8n.onnx").strip() or "yolov8n.onnx"
-DETECT_CONFIDENCE = float(os.environ.get("CCTV_DETECT_CONFIDENCE", "0.18"))
+MIN_DETECT_CONFIDENCE = 0.75
+
+
+def _confidence(name: str, default: float) -> float:
+    try:
+        value = float(os.environ.get(name, default))
+    except (TypeError, ValueError):
+        value = default
+    return max(MIN_DETECT_CONFIDENCE, value)
+
+
+DETECT_CONFIDENCE = _confidence("CCTV_DETECT_CONFIDENCE", MIN_DETECT_CONFIDENCE)
 DETECT_FPS = _int("CCTV_DETECT_FPS", 3)
 DETECT_IMGSZ = _int("CCTV_DETECT_IMGSZ", 640)
 DETECT_THREADS = _int("CCTV_DETECT_THREADS", 2)

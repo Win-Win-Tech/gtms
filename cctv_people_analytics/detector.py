@@ -55,8 +55,6 @@ class PersonDetector:
         }
         self.overlay_jpeg: bytes | None = None
         self._fps_window: list[float] = []
-        self._last_tile_at = 0.0
-        self._last_tile_people: list[dict] = []
 
     def snapshot(self) -> dict[str, Any]:
         with self.lock:
@@ -231,12 +229,6 @@ class PersonDetector:
             imgsz=config.DETECT_IMGSZ,
         )
         people = self._boxes_from_results(results)
-        if not people:
-            now = time.monotonic()
-            if now - self._last_tile_at >= 2.0:
-                self._last_tile_people = self._detect_tiles(frame)
-                self._last_tile_at = now
-            people = list(self._last_tile_people)
         return self.tracker.update(people)
 
     def _boxes_from_results(self, results, offset_x: float = 0.0, offset_y: float = 0.0) -> list[dict]:
@@ -250,6 +242,9 @@ class PersonDetector:
             cls_id = int(box.cls[0]) if box.cls is not None else -1
             if cls_id != PERSON_CLASS_ID:
                 continue
+            confidence = float(box.conf[0])
+            if confidence < config.DETECT_CONFIDENCE:
+                continue
             xyxy = box.xyxy[0].tolist()
             people.append(
                 {
@@ -259,32 +254,9 @@ class PersonDetector:
                         float(xyxy[2]) + offset_x,
                         float(xyxy[3]) + offset_y,
                     ),
-                    "confidence": float(box.conf[0]),
+                    "confidence": confidence,
                 }
             )
-        return people
-
-    def _detect_tiles(self, frame: np.ndarray) -> list[dict]:
-        height, width = frame.shape[:2]
-        tiles = (
-            (0, 0, int(width * 0.62), height),
-            (int(width * 0.38), 0, width, height),
-            (0, int(height * 0.50), int(width * 0.60), height),
-        )
-        people: list[dict] = []
-        for x1, y1, x2, y2 in tiles:
-            tile = frame[y1:y2, x1:x2]
-            if tile.size == 0:
-                continue
-            results = self.model.predict(
-                tile,
-                conf=config.DETECT_CONFIDENCE,
-                classes=[PERSON_CLASS_ID],
-                verbose=False,
-                device="cpu",
-                imgsz=config.DETECT_IMGSZ,
-            )
-            people.extend(self._boxes_from_results(results, x1, y1))
         return people
 
     def _run(self) -> None:

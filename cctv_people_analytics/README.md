@@ -16,6 +16,7 @@ This folder does not change existing GTMS modules, APIs, database tables, or fro
 ## Phase 2
 
 - YOLOv8n ONNX person-only detection on CPU
+- A person is kept only when detection confidence is at least 75%
 - Configurable confidence threshold and 2-5 FPS inference
 - Live preview draws a green outline around each detected person
 - Overlay preview with bounding boxes, confidence, tracking ID, and visible count
