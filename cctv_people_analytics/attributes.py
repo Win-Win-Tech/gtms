@@ -17,6 +17,7 @@ HISTORY = 5
 MIN_FACE_PX = 16
 MIN_AGE_FACE_PX = 16
 MIN_FACE_SCORE = 0.30
+MIN_SHORT_BOX_FACE_SCORE = 0.62
 MAX_SHORT_BOX_FACE_STD = 48.0
 MIN_GENDER_CONFIDENCE = 70
 MAX_ALIGN_ERROR = 12.0
@@ -322,15 +323,16 @@ class AgeGenderEstimator:
         box_h = max(1.0, py2 - py1)
         if box_h < 70:
             return None
-        tall_person = box_h >= 140 and box_h >= 1.20 * box_w
+        standing = box_h >= 1.20 * box_w
         for face, scale, region in self._collect_faces(crop):
             region_origin_y = origin_y
             if not self._face_in_person(face, origin_x, region_origin_y, person_box):
                 continue
-            # Seated and lying people have short boxes, same as a clothes pile.
-            # A real face is smoother than patterned fabric, so keep the texture check
-            # and drop the high score cutoff that was hiding readable CCTV faces.
-            if not tall_person:
+            # A clothes pile is short and wide, and YuNet can still mark fabric as a face.
+            # Standing people keep the lower CCTV score. A short box needs a clearer face.
+            if not standing:
+                if float(face[-1]) < MIN_SHORT_BOX_FACE_SCORE:
+                    continue
                 if not self._geometry_ok(face):
                     continue
                 if self._face_std(region, face) > MAX_SHORT_BOX_FACE_STD:
