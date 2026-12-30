@@ -191,6 +191,8 @@ class PersonDetector:
             gender = person.get("gender") or "unknown"
             if gender in {"male", "female"} and age is not None:
                 label = f"ID {person['track_id']}  {gender.title()}, age {age}"
+            elif gender in {"male", "female"} and person.get("face_visible"):
+                label = f"ID {person['track_id']}  {gender.title()}, age uncertain"
             else:
                 label = f"ID {person['track_id']}  face not visible"
             cv2.rectangle(annotated, (x1, y1), (x2, y2), (0, 220, 80), 2)

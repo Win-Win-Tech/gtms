@@ -159,6 +159,10 @@
               const gender = person.gender.charAt(0).toUpperCase() + person.gender.slice(1);
               return "Person " + person.track_id + ": " + gender + ", age " + person.age;
             }
+            if ((person.gender === "male" || person.gender === "female") && person.face_visible) {
+              const gender = person.gender.charAt(0).toUpperCase() + person.gender.slice(1);
+              return "Person " + person.track_id + ": " + gender + ", age uncertain";
+            }
             return "Person " + person.track_id + ": face not visible";
           }).join("<br>")
         : "No person in view";
