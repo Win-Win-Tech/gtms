@@ -27,10 +27,12 @@ This folder does not change existing GTMS modules, APIs, database tables, or fro
 - The same person staying in view is not counted again
 - The count resets to zero at midnight Asia/Kolkata
 - A same-day restart keeps the saved count
-- Visible people are labeled with estimated age and gender only when a frontal face is clear enough to read
+- Visible people are labeled with estimated age and gender only when a clear face can be aligned
 - The preview card beside People count reports each visible person as Female or Male, with an estimated age
-- Age is shown only after several estimates agree. A small frontal face is reported as age uncertain
-- A person facing away from the camera is reported as face not visible until a frontal face can be read
+- Age and gender come from the FastFace EfficientNetV2-S model after the face is aligned
+- Age is shown only after several estimates agree. A small face is reported as age uncertain
+- A person facing away, looking down, or with a face too small to read is reported as face not visible
+- The face detector and age model download into `runtime/models` on first start if they are missing
 
 ## Run
 
