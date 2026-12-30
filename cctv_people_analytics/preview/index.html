@@ -161,7 +161,7 @@
         const gender = person.gender.charAt(0).toUpperCase() + person.gender.slice(1);
         return "ID " + person.track_id + "  " + gender + ", age " + person.age;
       }
-      if ((person.gender === "male" || person.gender === "female") && person.face_visible) {
+      if (person.gender === "male" || person.gender === "female") {
         const gender = person.gender.charAt(0).toUpperCase() + person.gender.slice(1);
         return "ID " + person.track_id + "  " + gender + ", age uncertain";
       }
@@ -210,7 +210,7 @@
               const gender = person.gender.charAt(0).toUpperCase() + person.gender.slice(1);
               return "Person " + person.track_id + ": " + gender + ", age " + person.age;
             }
-            if ((person.gender === "male" || person.gender === "female") && person.face_visible) {
+            if (person.gender === "male" || person.gender === "female") {
               const gender = person.gender.charAt(0).toUpperCase() + person.gender.slice(1);
               return "Person " + person.track_id + ": " + gender + ", age uncertain";
             }

@@ -193,7 +193,7 @@ class PersonDetector:
             gender = person.get("gender") or "unknown"
             if gender in {"male", "female"} and age is not None:
                 label = f"ID {person['track_id']}  {gender.title()}, age {age}"
-            elif gender in {"male", "female"} and person.get("face_visible"):
+            elif gender in {"male", "female"}:
                 label = f"ID {person['track_id']}  {gender.title()}, age uncertain"
             else:
                 label = f"ID {person['track_id']}  face not visible"
