@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -45,17 +46,75 @@ PREVIEW_WIDTH = _int("CCTV_PREVIEW_WIDTH", 1280)
 PREVIEW_FPS = _int("CCTV_PREVIEW_FPS", 15)
 
 DETECT_MODEL = os.environ.get("CCTV_DETECT_MODEL", "yolov8n.onnx").strip() or "yolov8n.onnx"
-DETECT_CONFIDENCE = float(os.environ.get("CCTV_DETECT_CONFIDENCE", "0.40"))
+MIN_DETECT_CONFIDENCE = 0.75
+
+
+def _confidence(name: str, default: float) -> float:
+    try:
+        value = float(os.environ.get(name, default))
+    except (TypeError, ValueError):
+        value = default
+    return max(MIN_DETECT_CONFIDENCE, value)
+
+
+DETECT_CONFIDENCE = _confidence("CCTV_DETECT_CONFIDENCE", MIN_DETECT_CONFIDENCE)
 DETECT_FPS = _int("CCTV_DETECT_FPS", 3)
-DETECT_IMGSZ = _int("CCTV_DETECT_IMGSZ", 320)
+DETECT_IMGSZ = _int("CCTV_DETECT_IMGSZ", 640)
 DETECT_THREADS = _int("CCTV_DETECT_THREADS", 2)
 
 STREAM_PATH = "camera-2"
 RUNTIME_DIR = ROOT / "runtime"
 LOCK_PATH = RUNTIME_DIR / "phase1.lock"
-MEDIAMTX_BIN = Path(
-    os.environ.get(
-        "CCTV_MEDIAMTX_BIN",
-        str(ROOT.parent / "patrol_backend" / "bin" / "mediamtx" / "mediamtx"),
-    )
-)
+
+
+def _mediamtx_bin() -> Path:
+    configured = os.environ.get("CCTV_MEDIAMTX_BIN", "").strip()
+    candidates = []
+    if configured:
+        candidates.append(Path(configured))
+    default = ROOT.parent / "patrol_backend" / "bin" / "mediamtx" / "mediamtx"
+    candidates.extend([default, default.with_suffix(".exe")])
+    for candidate in candidates:
+        if candidate.exists():
+            return candidate
+        exe = candidate.with_suffix(".exe")
+        if exe.exists():
+            return exe
+    return Path(configured) if configured else default
+
+
+MEDIAMTX_BIN = _mediamtx_bin()
+
+
+def _ffmpeg_bin() -> str:
+    configured = os.environ.get("CCTV_FFMPEG_BIN", "").strip()
+    if configured and Path(configured).exists():
+        return configured
+    found = shutil.which("ffmpeg")
+    if found:
+        return found
+    candidates = []
+    if os.name == "nt":
+        local = os.environ.get("LOCALAPPDATA", "")
+        candidates.extend(
+            [
+                Path(local) / "Microsoft" / "WinGet" / "Links" / "ffmpeg.exe",
+                Path(r"C:\ffmpeg\bin\ffmpeg.exe"),
+                Path(r"C:\Program Files\ffmpeg\bin\ffmpeg.exe"),
+                Path(r"C:\ProgramData\chocolatey\bin\ffmpeg.exe"),
+                Path.home() / "scoop" / "shims" / "ffmpeg.exe",
+            ]
+        )
+    for candidate in candidates:
+        if candidate.exists():
+            return str(candidate)
+    if os.name == "nt":
+        winget = Path(os.environ.get("LOCALAPPDATA", "")) / "Microsoft" / "WinGet" / "Packages"
+        if winget.exists():
+            matches = sorted(winget.glob("**/ffmpeg.exe"))
+            if matches:
+                return str(matches[-1])
+    return configured or "ffmpeg"
+
+
+FFMPEG_BIN = _ffmpeg_bin()

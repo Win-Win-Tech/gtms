@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import os
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -40,6 +41,7 @@ STATE: dict[str, Any] = {
 
 STOP = threading.Event()
 CHILDREN: dict[str, subprocess.Popen] = {}
+LOG_FILES: dict[str, Any] = {}
 DETECTOR = PersonDetector()
 
 
@@ -66,11 +68,8 @@ def snapshot_state() -> dict[str, Any]:
     return data
 
 
-def write_mediamtx_config() -> Path:
-    config.RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
-    path = config.RUNTIME_DIR / "mediamtx.yml"
-    path.write_text(
-        f"""api: yes
+def mediamtx_config_text() -> str:
+    return f"""api: yes
 apiAddress: 127.0.0.1:{config.MTX_API_PORT}
 hls: yes
 hlsAddress: :{config.MTX_HLS_PORT}
@@ -93,17 +92,150 @@ pathDefaults:
 paths:
   {config.STREAM_PATH}:
     source: publisher
-""",
-        encoding="utf-8",
-    )
+"""
+
+
+def write_mediamtx_config() -> Path:
+    """Write the isolated MediaMTX config without truncating a file MediaMTX is watching."""
+    config.RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+    path = config.RUNTIME_DIR / "mediamtx.yml"
+    text = mediamtx_config_text()
+    if path.exists() and path.read_text(encoding="utf-8") == text:
+        return path
+    tmp = path.with_suffix(".yml.tmp")
+    tmp.write_text(text, encoding="utf-8")
+    tmp.replace(path)
     return path
+
+
+def _reopen_log(name: str, path: Path):
+    previous = LOG_FILES.get(name)
+    if previous is not None:
+        try:
+            previous.close()
+        except OSError:
+            pass
+    handle = open(path, "ab")
+    LOG_FILES[name] = handle
+    return handle
+
+
+def port_open(port: int) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.settimeout(0.4)
+        return sock.connect_ex(("127.0.0.1", port)) == 0
+
+
+def pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        import ctypes
+
+        handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, pid)
+        if handle:
+            ctypes.windll.kernel32.CloseHandle(handle)
+            return True
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def _process_commands() -> list[tuple[int, str]]:
+    rows: list[tuple[int, str]] = []
+    if os.name == "nt":
+        try:
+            raw = subprocess.check_output(
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-Command",
+                    "Get-CimInstance Win32_Process | Select-Object ProcessId,CommandLine | ConvertTo-Json -Compress",
+                ],
+                text=True,
+                stderr=subprocess.DEVNULL,
+                timeout=20,
+            )
+            payload = json.loads(raw or "[]")
+        except Exception:
+            return rows
+        if isinstance(payload, dict):
+            payload = [payload]
+        for item in payload or []:
+            try:
+                rows.append((int(item.get("ProcessId")), item.get("CommandLine") or ""))
+            except (TypeError, ValueError):
+                continue
+        return rows
+    proc_root = Path("/proc")
+    if not proc_root.exists():
+        return rows
+    for entry in proc_root.iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            cmd = (entry / "cmdline").read_bytes().replace(b"\x00", b" ").decode("utf-8", errors="replace")
+        except OSError:
+            continue
+        rows.append((int(entry.name), cmd))
+    return rows
+
+
+def _normalized(text: str) -> str:
+    return text.replace("/", "\\").lower()
+
+
+def stop_leftover_stream_processes() -> None:
+    """Stop orphan MediaMTX/FFmpeg from this checkout that still hold the isolated ports."""
+    own_pids = {os.getpid()}
+    for proc in CHILDREN.values():
+        if proc.poll() is None:
+            own_pids.add(proc.pid)
+    marker = _normalized(str((config.RUNTIME_DIR / "mediamtx.yml").resolve()))
+    local_stream = f"127.0.0.1:{config.MTX_RTSP_PORT}/{config.STREAM_PATH}"
+    for pid, command in _process_commands():
+        if pid in own_pids or not command:
+            continue
+        normalized = _normalized(command)
+        ours = marker in normalized or (
+            "ffmpeg" in normalized and local_stream in command and "camera-2" in command
+        )
+        if not ours:
+            continue
+        log(f"Stopping leftover stream process pid={pid}")
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            continue
+    deadline = time.time() + 5
+    while time.time() < deadline and _our_mediamtx_still_running():
+        time.sleep(0.2)
+
+
+def _our_mediamtx_still_running() -> bool:
+    marker = _normalized(str((config.RUNTIME_DIR / "mediamtx.yml").resolve()))
+    own = CHILDREN.get("mediamtx")
+    own_pid = own.pid if own is not None and own.poll() is None else None
+    for pid, command in _process_commands():
+        if pid == own_pid or not command:
+            continue
+        if marker in _normalized(command):
+            return True
+    return False
 
 
 def start_mediamtx() -> subprocess.Popen:
     cfg = write_mediamtx_config()
     if not config.MEDIAMTX_BIN.exists():
         raise FileNotFoundError(f"MediaMTX binary not found: {config.MEDIAMTX_BIN}")
-    log_file = open(config.RUNTIME_DIR / "mediamtx.log", "ab")
+    if not child_running("mediamtx") and (
+        port_open(config.MTX_API_PORT) or port_open(config.MTX_RTSP_PORT) or port_open(config.MTX_HLS_PORT)
+    ):
+        stop_leftover_stream_processes()
+    log_file = _reopen_log("mediamtx", config.RUNTIME_DIR / "mediamtx.log")
     proc = subprocess.Popen(
         [str(config.MEDIAMTX_BIN), str(cfg)],
         cwd=str(config.RUNTIME_DIR),
@@ -112,13 +244,17 @@ def start_mediamtx() -> subprocess.Popen:
     )
     CHILDREN["mediamtx"] = proc
     log(f"MediaMTX started pid={proc.pid}")
+    time.sleep(0.8)
+    if proc.poll() is not None:
+        err = last_mediamtx_error() or f"MediaMTX exited with code {proc.returncode}"
+        log(f"MediaMTX exited immediately: {err[-240:]}")
     return proc
 
 
 def ffmpeg_command() -> list[str]:
     publish_url = f"rtsp://127.0.0.1:{config.MTX_RTSP_PORT}/{config.STREAM_PATH}"
     return [
-        "ffmpeg",
+        config.FFMPEG_BIN,
         "-hide_banner",
         "-loglevel",
         "warning",
@@ -153,7 +289,7 @@ def ffmpeg_command() -> list[str]:
 
 def start_ffmpeg() -> subprocess.Popen:
     err_path = config.RUNTIME_DIR / "ffmpeg.log"
-    err_file = open(err_path, "ab")
+    err_file = _reopen_log("ffmpeg", err_path)
     proc = subprocess.Popen(
         ffmpeg_command(),
         stdout=subprocess.DEVNULL,
@@ -193,17 +329,35 @@ def child_running(name: str) -> bool:
     return proc is not None and proc.poll() is None
 
 
-def last_ffmpeg_error() -> str:
-    path = config.RUNTIME_DIR / "ffmpeg.log"
+def _tail_log(path: Path) -> str:
     if not path.exists():
         return ""
+    with path.open("rb") as handle:
+        handle.seek(0, os.SEEK_END)
+        size = handle.tell()
+        handle.seek(max(0, size - 65536))
+        text = handle.read().decode("utf-8", errors="replace")
     lines = []
-    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+    for line in text.splitlines():
         if "no version information available" in line:
             continue
         if line.strip():
             lines.append(line)
     return redact_text("\n".join(lines[-20:])).strip()
+
+
+def last_mediamtx_error() -> str:
+    text = _tail_log(config.RUNTIME_DIR / "mediamtx.log")
+    errors = [
+        line
+        for line in text.splitlines()
+        if " ERR " in line or "error" in line.lower() or "address already" in line.lower()
+    ]
+    return "\n".join(errors[-8:]) or text
+
+
+def last_ffmpeg_error() -> str:
+    return _tail_log(config.RUNTIME_DIR / "ffmpeg.log")
 
 
 def stop_child(name: str) -> None:
@@ -223,8 +377,9 @@ def monitor_loop() -> None:
     while not STOP.is_set():
         try:
             if not child_running("mediamtx"):
-                update_state(connection_status="offline", stream_status="offline", last_error="MediaMTX is not running")
-                log("MediaMTX is not running; restarting")
+                err = last_mediamtx_error() or "MediaMTX is not running"
+                update_state(connection_status="offline", stream_status="offline", last_error=err[-400:])
+                log(f"MediaMTX is not running; restarting. {err[-240:]}")
                 stop_child("ffmpeg")
                 start_mediamtx()
                 with STATE_LOCK:
@@ -350,8 +505,8 @@ def acquire_lock() -> None:
     if config.LOCK_PATH.exists():
         try:
             old_pid = int(config.LOCK_PATH.read_text(encoding="utf-8").strip())
-            os.kill(old_pid, 0)
-            raise SystemExit(f"Phase 1 supervisor already running pid={old_pid}")
+            if pid_alive(old_pid):
+                raise SystemExit(f"Phase 1 supervisor already running pid={old_pid}")
         except (ValueError, OSError, ProcessLookupError):
             pass
     config.LOCK_PATH.write_text(str(os.getpid()), encoding="utf-8")
@@ -386,6 +541,7 @@ def main() -> None:
     signal.signal(signal.SIGINT, shutdown)
     signal.signal(signal.SIGTERM, shutdown)
 
+    stop_leftover_stream_processes()
     start_mediamtx()
     time.sleep(1)
     start_ffmpeg()

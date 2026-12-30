@@ -68,6 +68,8 @@ class DailyPeopleCounter:
         self.rollover_if_needed()
         self.next_id = max(self.next_id, int(next_id))
         if self.resume_pending:
+            if not track_ids:
+                return self.people_count
             self.seen_ids.update(int(track_id) for track_id in track_ids)
             self.resume_pending = False
             self.save()

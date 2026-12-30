@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import socket
 import subprocess
 import threading
 import time
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -13,6 +15,7 @@ import cv2
 import numpy as np
 
 import config
+from attributes import AgeGenderEstimator
 from counter import DailyPeopleCounter
 from tracker import IouTracker
 
@@ -27,6 +30,7 @@ class PersonDetector:
         self.tracker = IouTracker()
         self.counter = DailyPeopleCounter(config.RUNTIME_DIR / "daily_count.json")
         self.tracker.next_id = self.counter.next_id
+        self.attributes = AgeGenderEstimator()
         self.model = None
         self.latest_frame: np.ndarray | None = None
         self.last_frame_at = 0.0
@@ -46,6 +50,8 @@ class PersonDetector:
             "last_detection_at": None,
             "people": [],
             "last_error": "",
+            "frame_width": int(config.PREVIEW_WIDTH),
+            "frame_height": int(round(config.PREVIEW_WIDTH * 9 / 16)),
         }
         self.overlay_jpeg: bytes | None = None
         self._fps_window: list[float] = []
@@ -78,17 +84,47 @@ class PersonDetector:
         elif model_path.exists():
             source = str(model_path)
         elif config.DETECT_MODEL.endswith(".onnx"):
-            pt_model = YOLO("yolov8n.pt")
-            pt_model.export(format="onnx", imgsz=config.DETECT_IMGSZ, simplify=True)
             source = "yolov8n.onnx"
         else:
             source = config.DETECT_MODEL
+        if str(source).endswith(".onnx") and not self._onnx_matches_imgsz(Path(source)):
+            pt_model = YOLO("yolov8n.pt")
+            pt_model.export(format="onnx", imgsz=config.DETECT_IMGSZ, simplify=True)
+            source = "yolov8n.onnx"
+        elif not Path(source).exists() and config.DETECT_MODEL.endswith(".onnx"):
+            pt_model = YOLO("yolov8n.pt")
+            pt_model.export(format="onnx", imgsz=config.DETECT_IMGSZ, simplify=True)
+            source = "yolov8n.onnx"
         self.model = YOLO(source)
+
+    def _onnx_matches_imgsz(self, path: Path) -> bool:
+        if not path.exists():
+            return False
+        try:
+            import onnxruntime as ort
+
+            session = ort.InferenceSession(str(path), providers=["CPUExecutionProvider"])
+            shape = session.get_inputs()[0].shape
+            return len(shape) == 4 and int(shape[2]) == config.DETECT_IMGSZ and int(shape[3]) == config.DETECT_IMGSZ
+        except Exception:
+            return False
 
     def _frame_size(self) -> tuple[int, int]:
         width = int(config.PREVIEW_WIDTH)
         height = int(round(width * 9 / 16))
         return width, height
+
+    def _local_stream_up(self) -> bool:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.settimeout(0.4)
+            return sock.connect_ex(("127.0.0.1", config.MTX_RTSP_PORT)) == 0
+
+    def _mark_stream_offline(self) -> None:
+        with self.lock:
+            self.latest["detector_status"] = "reconnecting"
+            self.latest["last_error"] = "Local camera stream is offline"
+            self.latest["visible_people"] = 0
+            self.latest["people"] = []
 
     def _start_ffmpeg_reader(self) -> None:
         self._stop_ffmpeg_reader()
@@ -99,7 +135,7 @@ class PersonDetector:
         url = f"rtsp://127.0.0.1:{config.MTX_RTSP_PORT}/{config.STREAM_PATH}"
         self.ffmpeg_proc = subprocess.Popen(
             [
-                "ffmpeg",
+                config.FFMPEG_BIN,
                 "-hide_banner",
                 "-loglevel",
                 "error",
@@ -151,14 +187,21 @@ class PersonDetector:
         annotated = frame.copy()
         for person in people:
             x1, y1, x2, y2 = [int(v) for v in person["box"]]
-            label = f"ID {person['track_id']} {person['confidence']:.2f}"
+            age = person.get("age")
+            gender = person.get("gender") or "unknown"
+            if gender in {"male", "female"} and age is not None:
+                label = f"ID {person['track_id']}  {gender.title()}, age {age}"
+            elif gender in {"male", "female"}:
+                label = f"ID {person['track_id']}  {gender.title()}, age uncertain"
+            else:
+                label = f"ID {person['track_id']}  face not visible"
             cv2.rectangle(annotated, (x1, y1), (x2, y2), (0, 220, 80), 2)
             cv2.putText(
                 annotated,
                 label,
-                (x1, max(20, y1 - 8)),
+                (x1, max(24, y1 - 8)),
                 cv2.FONT_HERSHEY_SIMPLEX,
-                0.6,
+                0.8,
                 (0, 220, 80),
                 2,
                 cv2.LINE_AA,
@@ -185,22 +228,36 @@ class PersonDetector:
             device="cpu",
             imgsz=config.DETECT_IMGSZ,
         )
-        people: list[dict] = []
-        if results:
-            boxes = results[0].boxes
-            if boxes is not None:
-                for box in boxes:
-                    cls_id = int(box.cls[0]) if box.cls is not None else -1
-                    if cls_id != PERSON_CLASS_ID:
-                        continue
-                    xyxy = box.xyxy[0].tolist()
-                    people.append(
-                        {
-                            "box": (float(xyxy[0]), float(xyxy[1]), float(xyxy[2]), float(xyxy[3])),
-                            "confidence": float(box.conf[0]),
-                        }
-                    )
+        people = self._boxes_from_results(results)
         return self.tracker.update(people)
+
+    def _boxes_from_results(self, results, offset_x: float = 0.0, offset_y: float = 0.0) -> list[dict]:
+        people: list[dict] = []
+        if not results:
+            return people
+        boxes = results[0].boxes
+        if boxes is None:
+            return people
+        for box in boxes:
+            cls_id = int(box.cls[0]) if box.cls is not None else -1
+            if cls_id != PERSON_CLASS_ID:
+                continue
+            confidence = float(box.conf[0])
+            if confidence < config.DETECT_CONFIDENCE:
+                continue
+            xyxy = box.xyxy[0].tolist()
+            people.append(
+                {
+                    "box": (
+                        float(xyxy[0]) + offset_x,
+                        float(xyxy[1]) + offset_y,
+                        float(xyxy[2]) + offset_x,
+                        float(xyxy[3]) + offset_y,
+                    ),
+                    "confidence": confidence,
+                }
+            )
+        return people
 
     def _run(self) -> None:
         try:
@@ -216,6 +273,11 @@ class PersonDetector:
         while not self.stop.is_set():
             started = time.monotonic()
             try:
+                if not self._local_stream_up():
+                    self._mark_stream_offline()
+                    self._stop_ffmpeg_reader()
+                    time.sleep(1)
+                    continue
                 if self.ffmpeg_proc is None or self.ffmpeg_proc.poll() is not None:
                     raise RuntimeError("AI frame reader stopped")
                 with self.frame_lock:
@@ -230,6 +292,7 @@ class PersonDetector:
                 if self.counter.rollover_if_needed():
                     self.tracker = IouTracker()
                 people = self._detect(frame)
+                people = self.attributes.annotate(frame, people)
                 people_count = self.counter.observe(
                     [int(person["track_id"]) for person in people],
                     self.tracker.next_id,
@@ -240,10 +303,13 @@ class PersonDetector:
                 elapsed = max(0.001, time.monotonic() - started)
                 self._fps_window.append(1.0 / elapsed)
                 self._fps_window = self._fps_window[-20:]
+                frame_height, frame_width = frame.shape[:2]
                 with self.lock:
                     self.latest.update(
                         {
                             "detector_status": "running",
+                            "frame_width": int(frame_width),
+                            "frame_height": int(frame_height),
                             "visible_people": len(people),
                             "people_count": people_count,
                             "count_date": self.counter.date,
@@ -253,6 +319,11 @@ class PersonDetector:
                                     "track_id": p["track_id"],
                                     "confidence": round(p["confidence"], 3),
                                     "box": [round(v, 1) for v in p["box"]],
+                                    "gender": p.get("gender") or "unknown",
+                                    "age": p.get("age"),
+                                    "gender_confidence": p.get("gender_confidence"),
+                                    "age_confidence": p.get("age_confidence"),
+                                    "face_visible": bool(p.get("face_visible")),
                                 }
                                 for p in people
                             ],
@@ -269,6 +340,8 @@ class PersonDetector:
                 with self.lock:
                     self.latest["detector_status"] = "reconnecting"
                     self.latest["last_error"] = str(exc)
+                    self.latest["visible_people"] = 0
+                    self.latest["people"] = []
                 self._start_ffmpeg_reader()
                 time.sleep(2)
                 continue
