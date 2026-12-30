@@ -43,6 +43,8 @@ python3 -m venv .venv
 # .venv/bin/python -c "from ultralytics import YOLO; YOLO('yolov8n.pt').export(format='onnx', imgsz=640)"
 cp .env.example .env
 # edit .env with the real RTSP URL and a preview token
+# On Windows also set CCTV_MEDIAMTX_BIN to the full path of mediamtx.exe.
+# If ffmpeg is not on PATH, set CCTV_FFMPEG_BIN to the full path of ffmpeg.exe.
 .venv/bin/python supervisor.py
 ```
 
@@ -58,3 +60,4 @@ The browser never receives the RTSP URL or camera password.
 
 The current GTMS live view uses ports 8554 / 8888 / 8889 / 9997.
 This service uses 18554 / 18888 / 18889 / 19997 so the two gateways stay separate.
+If a previous Camera-2 MediaMTX is still running, the supervisor stops that leftover process before starting a new one. It does not rewrite `runtime/mediamtx.yml` while MediaMTX is watching the file.

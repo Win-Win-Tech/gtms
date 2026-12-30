@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import socket
 import subprocess
 import threading
 import time
@@ -113,6 +114,18 @@ class PersonDetector:
         height = int(round(width * 9 / 16))
         return width, height
 
+    def _local_stream_up(self) -> bool:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.settimeout(0.4)
+            return sock.connect_ex(("127.0.0.1", config.MTX_RTSP_PORT)) == 0
+
+    def _mark_stream_offline(self) -> None:
+        with self.lock:
+            self.latest["detector_status"] = "reconnecting"
+            self.latest["last_error"] = "Local camera stream is offline"
+            self.latest["visible_people"] = 0
+            self.latest["people"] = []
+
     def _start_ffmpeg_reader(self) -> None:
         self._stop_ffmpeg_reader()
         with self.frame_lock:
@@ -122,7 +135,7 @@ class PersonDetector:
         url = f"rtsp://127.0.0.1:{config.MTX_RTSP_PORT}/{config.STREAM_PATH}"
         self.ffmpeg_proc = subprocess.Popen(
             [
-                "ffmpeg",
+                config.FFMPEG_BIN,
                 "-hide_banner",
                 "-loglevel",
                 "error",
@@ -283,6 +296,11 @@ class PersonDetector:
         while not self.stop.is_set():
             started = time.monotonic()
             try:
+                if not self._local_stream_up():
+                    self._mark_stream_offline()
+                    self._stop_ffmpeg_reader()
+                    time.sleep(1)
+                    continue
                 if self.ffmpeg_proc is None or self.ffmpeg_proc.poll() is not None:
                     raise RuntimeError("AI frame reader stopped")
                 with self.frame_lock:
@@ -342,6 +360,8 @@ class PersonDetector:
                 with self.lock:
                     self.latest["detector_status"] = "reconnecting"
                     self.latest["last_error"] = str(exc)
+                    self.latest["visible_people"] = 0
+                    self.latest["people"] = []
                 self._start_ffmpeg_reader()
                 time.sleep(2)
                 continue
