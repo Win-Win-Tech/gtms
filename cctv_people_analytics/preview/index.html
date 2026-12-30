@@ -18,6 +18,8 @@
     video[hidden], img.overlay[hidden] { display: none !important; }
     .row { display: flex; gap: 16px; flex-wrap: wrap; margin: 12px 0; }
     .card { background: #1c1c1c; padding: 12px 14px; border-radius: 8px; min-width: 160px; }
+    .card.attrs { min-width: 280px; }
+    #attrSummary { display: block; margin-top: 6px; font-size: 18px; line-height: 1.45; }
     button { background: #2563eb; color: white; border: 0; border-radius: 6px; padding: 8px 12px; cursor: pointer; }
     pre { white-space: pre-wrap; background: #1c1c1c; padding: 12px; border-radius: 8px; }
     .muted { color: #aaa; font-size: 13px; }
@@ -35,7 +37,7 @@
     <p class="muted">This page is a temporary test view. It does not use the existing GTMS frontend. The RTSP URL stays on the server.</p>
     <div class="row">
       <div class="card">People count<br><strong id="eventCount">-</strong></div>
-      <div class="card">Age / gender<br><strong id="attrSummary">-</strong></div>
+      <div class="card attrs">Age / gender<br><strong id="attrSummary">-</strong></div>
       <div class="card">Visible now<br><strong id="visibleCount">-</strong></div>
       <div class="card">Inference FPS<br><strong id="inferFps">-</strong></div>
       <div class="card">Detector<br><strong id="detectorState">-</strong></div>
@@ -153,9 +155,11 @@
       const people = data.people || [];
       document.getElementById("attrSummary").innerHTML = people.length
         ? people.map((person) => {
-            const age = person.age == null ? "age unknown" : ("age " + person.age);
-            const gender = person.gender && person.gender !== "unknown" ? person.gender : "gender unknown";
-            return "ID " + person.track_id + ": " + gender + ", " + age;
+            if ((person.gender === "male" || person.gender === "female") && person.age != null) {
+              const gender = person.gender.charAt(0).toUpperCase() + person.gender.slice(1);
+              return "Person " + person.track_id + ": " + gender + ", age " + person.age;
+            }
+            return "Person " + person.track_id + ": face not visible";
           }).join("<br>")
         : "No person in view";
       document.getElementById("inferFps").textContent = data.inference_fps ?? "-";

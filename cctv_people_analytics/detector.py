@@ -176,8 +176,10 @@ class PersonDetector:
             x1, y1, x2, y2 = [int(v) for v in person["box"]]
             age = person.get("age")
             gender = person.get("gender") or "unknown"
-            age_text = str(age) if age is not None else "age unknown"
-            label = f"ID {person['track_id']} {gender} {age_text}"
+            if gender in {"male", "female"} and age is not None:
+                label = f"ID {person['track_id']}  {gender.title()}, age {age}"
+            else:
+                label = f"ID {person['track_id']}  face not visible"
             cv2.rectangle(annotated, (x1, y1), (x2, y2), (0, 220, 80), 2)
             cv2.putText(
                 annotated,
@@ -321,6 +323,8 @@ class PersonDetector:
                                     "box": [round(v, 1) for v in p["box"]],
                                     "gender": p.get("gender") or "unknown",
                                     "age": p.get("age"),
+                                    "gender_confidence": p.get("gender_confidence"),
+                                    "age_confidence": p.get("age_confidence"),
                                     "face_visible": bool(p.get("face_visible")),
                                 }
                                 for p in people

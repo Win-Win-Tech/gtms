@@ -27,8 +27,8 @@ This folder does not change existing GTMS modules, APIs, database tables, or fro
 - The count resets to zero at midnight Asia/Kolkata
 - A same-day restart keeps the saved count
 - Visible people are labeled with estimated age and gender when a face is visible
-- Age and gender are estimates and appear beside the people count
-- A person facing away from the camera stays unlabeled until a face is visible
+- The preview card beside People count reports each visible person as Female or Male, with an estimated age
+- A person facing away from the camera is reported as face not visible until a face can be read
 
 ## Run
 

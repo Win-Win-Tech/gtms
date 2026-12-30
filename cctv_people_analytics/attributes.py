@@ -191,6 +191,10 @@ class AgeGenderEstimator:
         crop = frame[y1:y2, x1:x2]
         if crop.size == 0 or self.predictor is None:
             return {"gender": "unknown", "age": None, "face_visible": False}
+        short_side = min(crop.shape[:2])
+        if short_side < 160:
+            scale = 160 / short_side
+            crop = cv2.resize(crop, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
         rgb = cv2.cvtColor(crop, cv2.COLOR_BGR2RGB)
         result = self.predictor.predict_face(rgb)
         gender = _normalize_gender(str((result.get("gender") or {}).get("value") or "unknown"))
@@ -245,16 +249,21 @@ class AgeGenderEstimator:
             if cache_fresh:
                 person.update(cached["estimate"])
                 continue
-            face = None
-            face_frame = frame
             searched_recently = bool(cached and now - cached.get("searched_at", 0) < REFRESH_SECONDS)
+            candidates: list[tuple[np.ndarray, tuple[int, int, int, int]]] = []
             if not searched_recently:
                 cropped = self._face_in_person_crop(frame, person["box"])
                 if cropped is not None:
-                    face_frame, face = cropped
-            if face is None:
-                face = self._face_for_person(person["box"], faces)
-            if face is None:
+                    candidates.append(cropped)
+            full_face = self._face_for_person(person["box"], faces)
+            if full_face is not None:
+                candidates.append((frame, full_face))
+            estimate = None
+            for face_frame, face in candidates:
+                current = self._estimate_face(face_frame, face)
+                if estimate is None or int(current.get("gender_confidence") or 0) > int(estimate.get("gender_confidence") or 0):
+                    estimate = current
+            if estimate is None:
                 if cached and cached.get("face_visible") and now - cached["at"] < HOLD_SECONDS:
                     held = dict(cached["estimate"])
                     held["face_visible"] = False
@@ -271,24 +280,25 @@ class AgeGenderEstimator:
                         "history": list(cached.get("history") or []) if cached else [],
                     }
                 continue
-            estimate = self._estimate_face(face_frame, face)
             confidence = estimate.get("gender_confidence")
-            if confidence is not None and int(confidence) < 60:
-                if cached and cached.get("face_visible"):
+            if confidence is not None and int(confidence) < 55:
+                if cached and cached.get("estimate", {}).get("gender") in {"male", "female"}:
                     person.update(cached["estimate"])
+                    cached["searched_at"] = now
                 else:
-                    person.update({"gender": "unknown", "age": None, "face_visible": False})
+                    person.update({"gender": "unknown", "age": None, "face_visible": True})
+                    self.cache[track_id] = {
+                        "at": now,
+                        "searched_at": now,
+                        "face_visible": False,
+                        "estimate": {"gender": "unknown", "age": None, "face_visible": True},
+                        "history": list(cached.get("history") or []) if cached else [],
+                    }
                 continue
             history = list(cached.get("history") or []) if cached else []
             history.append(estimate)
             history = history[-HISTORY:]
             stable = self._stable_estimate(history)
-            agreed = [item["gender"] for item in history if item.get("gender") in {"male", "female"}]
-            if len(agreed) < 2 or agreed[-1] != agreed[-2]:
-                if cached and cached.get("estimate", {}).get("gender") in {"male", "female"}:
-                    stable = dict(cached["estimate"])
-                else:
-                    stable = {"gender": "unknown", "age": None, "face_visible": True}
             self.cache[track_id] = {
                 "at": now,
                 "searched_at": now,
