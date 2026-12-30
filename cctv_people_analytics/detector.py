@@ -6,6 +6,7 @@ import subprocess
 import threading
 import time
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -13,6 +14,7 @@ import cv2
 import numpy as np
 
 import config
+from attributes import AgeGenderEstimator
 from counter import DailyPeopleCounter
 from tracker import IouTracker
 
@@ -27,6 +29,7 @@ class PersonDetector:
         self.tracker = IouTracker()
         self.counter = DailyPeopleCounter(config.RUNTIME_DIR / "daily_count.json")
         self.tracker.next_id = self.counter.next_id
+        self.attributes = AgeGenderEstimator()
         self.model = None
         self.latest_frame: np.ndarray | None = None
         self.last_frame_at = 0.0
@@ -49,6 +52,8 @@ class PersonDetector:
         }
         self.overlay_jpeg: bytes | None = None
         self._fps_window: list[float] = []
+        self._last_tile_at = 0.0
+        self._last_tile_people: list[dict] = []
 
     def snapshot(self) -> dict[str, Any]:
         with self.lock:
@@ -78,12 +83,30 @@ class PersonDetector:
         elif model_path.exists():
             source = str(model_path)
         elif config.DETECT_MODEL.endswith(".onnx"):
-            pt_model = YOLO("yolov8n.pt")
-            pt_model.export(format="onnx", imgsz=config.DETECT_IMGSZ, simplify=True)
             source = "yolov8n.onnx"
         else:
             source = config.DETECT_MODEL
+        if str(source).endswith(".onnx") and not self._onnx_matches_imgsz(Path(source)):
+            pt_model = YOLO("yolov8n.pt")
+            pt_model.export(format="onnx", imgsz=config.DETECT_IMGSZ, simplify=True)
+            source = "yolov8n.onnx"
+        elif not Path(source).exists() and config.DETECT_MODEL.endswith(".onnx"):
+            pt_model = YOLO("yolov8n.pt")
+            pt_model.export(format="onnx", imgsz=config.DETECT_IMGSZ, simplify=True)
+            source = "yolov8n.onnx"
         self.model = YOLO(source)
+
+    def _onnx_matches_imgsz(self, path: Path) -> bool:
+        if not path.exists():
+            return False
+        try:
+            import onnxruntime as ort
+
+            session = ort.InferenceSession(str(path), providers=["CPUExecutionProvider"])
+            shape = session.get_inputs()[0].shape
+            return len(shape) == 4 and int(shape[2]) == config.DETECT_IMGSZ and int(shape[3]) == config.DETECT_IMGSZ
+        except Exception:
+            return False
 
     def _frame_size(self) -> tuple[int, int]:
         width = int(config.PREVIEW_WIDTH)
@@ -151,14 +174,17 @@ class PersonDetector:
         annotated = frame.copy()
         for person in people:
             x1, y1, x2, y2 = [int(v) for v in person["box"]]
-            label = f"ID {person['track_id']} {person['confidence']:.2f}"
+            age = person.get("age")
+            gender = person.get("gender") or "unknown"
+            age_text = str(age) if age is not None else "age unknown"
+            label = f"ID {person['track_id']} {gender} {age_text}"
             cv2.rectangle(annotated, (x1, y1), (x2, y2), (0, 220, 80), 2)
             cv2.putText(
                 annotated,
                 label,
-                (x1, max(20, y1 - 8)),
+                (x1, max(24, y1 - 8)),
                 cv2.FONT_HERSHEY_SIMPLEX,
-                0.6,
+                0.8,
                 (0, 220, 80),
                 2,
                 cv2.LINE_AA,
@@ -185,22 +211,61 @@ class PersonDetector:
             device="cpu",
             imgsz=config.DETECT_IMGSZ,
         )
-        people: list[dict] = []
-        if results:
-            boxes = results[0].boxes
-            if boxes is not None:
-                for box in boxes:
-                    cls_id = int(box.cls[0]) if box.cls is not None else -1
-                    if cls_id != PERSON_CLASS_ID:
-                        continue
-                    xyxy = box.xyxy[0].tolist()
-                    people.append(
-                        {
-                            "box": (float(xyxy[0]), float(xyxy[1]), float(xyxy[2]), float(xyxy[3])),
-                            "confidence": float(box.conf[0]),
-                        }
-                    )
+        people = self._boxes_from_results(results)
+        if not people:
+            now = time.monotonic()
+            if now - self._last_tile_at >= 2.0:
+                self._last_tile_people = self._detect_tiles(frame)
+                self._last_tile_at = now
+            people = list(self._last_tile_people)
         return self.tracker.update(people)
+
+    def _boxes_from_results(self, results, offset_x: float = 0.0, offset_y: float = 0.0) -> list[dict]:
+        people: list[dict] = []
+        if not results:
+            return people
+        boxes = results[0].boxes
+        if boxes is None:
+            return people
+        for box in boxes:
+            cls_id = int(box.cls[0]) if box.cls is not None else -1
+            if cls_id != PERSON_CLASS_ID:
+                continue
+            xyxy = box.xyxy[0].tolist()
+            people.append(
+                {
+                    "box": (
+                        float(xyxy[0]) + offset_x,
+                        float(xyxy[1]) + offset_y,
+                        float(xyxy[2]) + offset_x,
+                        float(xyxy[3]) + offset_y,
+                    ),
+                    "confidence": float(box.conf[0]),
+                }
+            )
+        return people
+
+    def _detect_tiles(self, frame: np.ndarray) -> list[dict]:
+        height, width = frame.shape[:2]
+        tiles = (
+            (0, 0, int(width * 0.62), height),
+            (int(width * 0.38), 0, width, height),
+        )
+        people: list[dict] = []
+        for x1, y1, x2, y2 in tiles:
+            tile = frame[y1:y2, x1:x2]
+            if tile.size == 0:
+                continue
+            results = self.model.predict(
+                tile,
+                conf=config.DETECT_CONFIDENCE,
+                classes=[PERSON_CLASS_ID],
+                verbose=False,
+                device="cpu",
+                imgsz=config.DETECT_IMGSZ,
+            )
+            people.extend(self._boxes_from_results(results, x1, y1))
+        return people
 
     def _run(self) -> None:
         try:
@@ -230,6 +295,7 @@ class PersonDetector:
                 if self.counter.rollover_if_needed():
                     self.tracker = IouTracker()
                 people = self._detect(frame)
+                people = self.attributes.annotate(frame, people)
                 people_count = self.counter.observe(
                     [int(person["track_id"]) for person in people],
                     self.tracker.next_id,
@@ -253,6 +319,9 @@ class PersonDetector:
                                     "track_id": p["track_id"],
                                     "confidence": round(p["confidence"], 3),
                                     "box": [round(v, 1) for v in p["box"]],
+                                    "gender": p.get("gender") or "unknown",
+                                    "age": p.get("age"),
+                                    "face_visible": bool(p.get("face_visible")),
                                 }
                                 for p in people
                             ],

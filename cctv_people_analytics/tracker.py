@@ -21,11 +21,28 @@ def _iou(a: tuple[float, float, float, float], b: tuple[float, float, float, flo
     return inter / union if union else 0.0
 
 
-def dedupe_detections(detections: list[dict], iou_threshold: float = 0.6) -> list[dict]:
+def _iomin(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> float:
+    ax1, ay1, ax2, ay2 = a
+    bx1, by1, bx2, by2 = b
+    ix1, iy1 = max(ax1, bx1), max(ay1, by1)
+    ix2, iy2 = min(ax2, bx2), min(ay2, by2)
+    inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+    if inter <= 0:
+        return 0.0
+    area_a = max(0.0, ax2 - ax1) * max(0.0, ay2 - ay1)
+    area_b = max(0.0, bx2 - bx1) * max(0.0, by2 - by1)
+    smaller = min(area_a, area_b)
+    return inter / smaller if smaller else 0.0
+
+
+def dedupe_detections(detections: list[dict], iou_threshold: float = 0.4) -> list[dict]:
     ordered = sorted(detections, key=lambda item: float(item.get("confidence") or 0), reverse=True)
     kept: list[dict] = []
     for det in ordered:
-        if any(_iou(det["box"], other["box"]) >= iou_threshold for other in kept):
+        if any(
+            _iou(det["box"], other["box"]) >= iou_threshold or _iomin(det["box"], other["box"]) >= 0.65
+            for other in kept
+        ):
             continue
         kept.append(det)
     return kept
@@ -42,9 +59,9 @@ class Track:
 
 @dataclass
 class IouTracker:
-    iou_threshold: float = 0.3
-    max_missed: int = 45
-    max_missed_seconds: float = 20.0
+    iou_threshold: float = 0.2
+    max_missed: int = 180
+    max_missed_seconds: float = 90.0
     next_id: int = 1
     tracks: list[Track] = field(default_factory=list)
 
@@ -57,8 +74,9 @@ class IouTracker:
         for ti, track in enumerate(self.tracks):
             for di, det in enumerate(detections):
                 score = _iou(track.box, det["box"])
-                if score >= self.iou_threshold:
-                    pairs.append((score, ti, di))
+                overlap = _iomin(track.box, det["box"])
+                if score >= self.iou_threshold or overlap >= 0.55:
+                    pairs.append((max(score, overlap), ti, di))
         pairs.sort(reverse=True)
         assigned: dict[int, int] = {}
         for _score, ti, di in pairs:

@@ -35,6 +35,7 @@
     <p class="muted">This page is a temporary test view. It does not use the existing GTMS frontend. The RTSP URL stays on the server.</p>
     <div class="row">
       <div class="card">People count<br><strong id="eventCount">-</strong></div>
+      <div class="card">Age / gender<br><strong id="attrSummary">-</strong></div>
       <div class="card">Visible now<br><strong id="visibleCount">-</strong></div>
       <div class="card">Inference FPS<br><strong id="inferFps">-</strong></div>
       <div class="card">Detector<br><strong id="detectorState">-</strong></div>
@@ -149,6 +150,14 @@
     function renderDetections(data) {
       document.getElementById("visibleCount").textContent = data.visible_people ?? "-";
       document.getElementById("eventCount").textContent = data.people_count ?? data.detection_events ?? "-";
+      const people = data.people || [];
+      document.getElementById("attrSummary").innerHTML = people.length
+        ? people.map((person) => {
+            const age = person.age == null ? "age unknown" : ("age " + person.age);
+            const gender = person.gender && person.gender !== "unknown" ? person.gender : "gender unknown";
+            return "ID " + person.track_id + ": " + gender + ", " + age;
+          }).join("<br>")
+        : "No person in view";
       document.getElementById("inferFps").textContent = data.inference_fps ?? "-";
       document.getElementById("detectorState").textContent = data.detector_status ?? "-";
       detectionsEl.textContent = JSON.stringify(data, null, 2);

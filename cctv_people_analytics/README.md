@@ -26,6 +26,9 @@ This folder does not change existing GTMS modules, APIs, database tables, or fro
 - The same person staying in view is not counted again
 - The count resets to zero at midnight Asia/Kolkata
 - A same-day restart keeps the saved count
+- Visible people are labeled with estimated age and gender when a face is visible
+- Age and gender are estimates and appear beside the people count
+- A person facing away from the camera stays unlabeled until a face is visible
 
 ## Run
 
@@ -37,7 +40,7 @@ python3 -m venv .venv
 # Windows also needs the tzdata package for Asia/Kolkata timestamps.
 # .venv\Scripts\python -m pip install tzdata
 # If yolov8n.onnx is missing:
-# .venv/bin/python -c "from ultralytics import YOLO; YOLO('yolov8n.pt').export(format='onnx', imgsz=320)"
+# .venv/bin/python -c "from ultralytics import YOLO; YOLO('yolov8n.pt').export(format='onnx', imgsz=640)"
 cp .env.example .env
 # edit .env with the real RTSP URL and a preview token
 .venv/bin/python supervisor.py

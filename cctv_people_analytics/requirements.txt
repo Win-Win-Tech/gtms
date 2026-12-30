@@ -5,3 +5,4 @@ torchvision
 onnx
 onnxruntime
 tzdata
+age-and-gender
