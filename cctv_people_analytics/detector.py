@@ -13,6 +13,7 @@ import cv2
 import numpy as np
 
 import config
+from counter import DailyPeopleCounter
 from tracker import IouTracker
 
 IST = ZoneInfo("Asia/Kolkata")
@@ -24,6 +25,8 @@ class PersonDetector:
         self.lock = threading.Lock()
         self.stop = threading.Event()
         self.tracker = IouTracker()
+        self.counter = DailyPeopleCounter(config.RUNTIME_DIR / "daily_count.json")
+        self.tracker.next_id = self.counter.next_id
         self.model = None
         self.latest_frame: np.ndarray | None = None
         self.last_frame_at = 0.0
@@ -37,7 +40,9 @@ class PersonDetector:
             "inference_fps_target": config.DETECT_FPS,
             "inference_fps": 0.0,
             "visible_people": 0,
-            "detection_events": 0,
+            "people_count": self.counter.people_count,
+            "count_date": self.counter.date,
+            "detection_events": self.counter.people_count,
             "last_detection_at": None,
             "people": [],
             "last_error": "",
@@ -47,7 +52,10 @@ class PersonDetector:
 
     def snapshot(self) -> dict[str, Any]:
         with self.lock:
-            return dict(self.latest)
+            data = dict(self.latest)
+        data.update(self.counter.snapshot())
+        data["detection_events"] = data["people_count"]
+        return data
 
     def overlay_bytes(self) -> bytes | None:
         with self.lock:
@@ -158,7 +166,7 @@ class PersonDetector:
         stamp = datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST")
         cv2.putText(
             annotated,
-            f"{config.CAMERA_NAME}  people={len(people)}  {stamp}",
+            f"{config.CAMERA_NAME}  today={self.counter.people_count}  visible={len(people)}  {stamp}",
             (12, 28),
             cv2.FONT_HERSHEY_SIMPLEX,
             0.7,
@@ -219,7 +227,13 @@ class PersonDetector:
                 if frame_age is not None and frame_age > 5:
                     raise RuntimeError("AI frame reader stalled")
 
+                if self.counter.rollover_if_needed():
+                    self.tracker = IouTracker()
                 people = self._detect(frame)
+                people_count = self.counter.observe(
+                    [int(person["track_id"]) for person in people],
+                    self.tracker.next_id,
+                )
                 annotated = self._draw(frame, people)
                 ok_jpg, encoded = cv2.imencode(".jpg", annotated, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
                 now = datetime.now(IST).isoformat()
@@ -231,6 +245,9 @@ class PersonDetector:
                         {
                             "detector_status": "running",
                             "visible_people": len(people),
+                            "people_count": people_count,
+                            "count_date": self.counter.date,
+                            "detection_events": people_count,
                             "people": [
                                 {
                                     "track_id": p["track_id"],
@@ -245,7 +262,6 @@ class PersonDetector:
                         }
                     )
                     if people:
-                        self.latest["detection_events"] = int(self.latest["detection_events"]) + len(people)
                         self.latest["last_detection_at"] = now
                     if ok_jpg:
                         self.overlay_jpeg = encoded.tobytes()

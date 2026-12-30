@@ -1,11 +1,8 @@
-"""Lightweight IoU tracker for Phase 2 overlay IDs.
-
-This is not the Phase 3 counting tracker. IDs are only stable while a person
-stays visible. A long disappearance can produce a new ID.
-"""
+"""IoU tracker that keeps a person ID through short disappearances."""
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass, field
 
 
@@ -24,22 +21,36 @@ def _iou(a: tuple[float, float, float, float], b: tuple[float, float, float, flo
     return inter / union if union else 0.0
 
 
+def dedupe_detections(detections: list[dict], iou_threshold: float = 0.6) -> list[dict]:
+    ordered = sorted(detections, key=lambda item: float(item.get("confidence") or 0), reverse=True)
+    kept: list[dict] = []
+    for det in ordered:
+        if any(_iou(det["box"], other["box"]) >= iou_threshold for other in kept):
+            continue
+        kept.append(det)
+    return kept
+
+
 @dataclass
 class Track:
     track_id: int
     box: tuple[float, float, float, float]
     confidence: float
     missed: int = 0
+    last_seen: float = 0.0
 
 
 @dataclass
 class IouTracker:
     iou_threshold: float = 0.3
-    max_missed: int = 8
+    max_missed: int = 45
+    max_missed_seconds: float = 20.0
     next_id: int = 1
     tracks: list[Track] = field(default_factory=list)
 
     def update(self, detections: list[dict]) -> list[dict]:
+        now = time.monotonic()
+        detections = dedupe_detections(detections)
         unmatched_tracks = set(range(len(self.tracks)))
         unmatched_dets = set(range(len(detections)))
         pairs: list[tuple[float, int, int]] = []
@@ -62,6 +73,7 @@ class IouTracker:
             track.box = det["box"]
             track.confidence = det["confidence"]
             track.missed = 0
+            track.last_seen = now
             det["track_id"] = track.track_id
 
         for ti in unmatched_tracks:
@@ -69,10 +81,19 @@ class IouTracker:
 
         for di in unmatched_dets:
             det = detections[di]
-            track = Track(track_id=self.next_id, box=det["box"], confidence=det["confidence"])
+            track = Track(
+                track_id=self.next_id,
+                box=det["box"],
+                confidence=det["confidence"],
+                last_seen=now,
+            )
             self.next_id += 1
             self.tracks.append(track)
             det["track_id"] = track.track_id
 
-        self.tracks = [track for track in self.tracks if track.missed <= self.max_missed]
+        self.tracks = [
+            track
+            for track in self.tracks
+            if track.missed <= self.max_missed and (now - track.last_seen) <= self.max_missed_seconds
+        ]
         return detections

@@ -20,6 +20,13 @@ This folder does not change existing GTMS modules, APIs, database tables, or fro
 - Overlay preview with bounding boxes, confidence, tracking ID, and visible count
 - Detection statistics API at `/api/detections`
 
+## Daily people count
+
+- The people count increases only when a new person is found
+- The same person staying in view is not counted again
+- The count resets to zero at midnight Asia/Kolkata
+- A same-day restart keeps the saved count
+
 ## Run
 
 ```bash
