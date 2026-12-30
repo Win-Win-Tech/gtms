@@ -50,6 +50,8 @@ class PersonDetector:
             "last_detection_at": None,
             "people": [],
             "last_error": "",
+            "frame_width": int(config.PREVIEW_WIDTH),
+            "frame_height": int(round(config.PREVIEW_WIDTH * 9 / 16)),
         }
         self.overlay_jpeg: bytes | None = None
         self._fps_window: list[float] = []
@@ -267,6 +269,7 @@ class PersonDetector:
         tiles = (
             (0, 0, int(width * 0.62), height),
             (int(width * 0.38), 0, width, height),
+            (0, int(height * 0.50), int(width * 0.60), height),
         )
         people: list[dict] = []
         for x1, y1, x2, y2 in tiles:
@@ -328,10 +331,13 @@ class PersonDetector:
                 elapsed = max(0.001, time.monotonic() - started)
                 self._fps_window.append(1.0 / elapsed)
                 self._fps_window = self._fps_window[-20:]
+                frame_height, frame_width = frame.shape[:2]
                 with self.lock:
                     self.latest.update(
                         {
                             "detector_status": "running",
+                            "frame_width": int(frame_width),
+                            "frame_height": int(frame_height),
                             "visible_people": len(people),
                             "people_count": people_count,
                             "count_date": self.counter.date,

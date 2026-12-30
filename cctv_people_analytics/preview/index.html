@@ -14,8 +14,10 @@
     .offline { background: #7f1d1d; }
     .warn { background: #78350f; }
     main { padding: 16px 20px 32px; }
-    video, img.overlay { width: min(1100px, 100%); background: #000; border-radius: 8px; display: block; }
-    video[hidden], img.overlay[hidden] { display: none !important; }
+    .stage { position: relative; width: min(1100px, 100%); }
+    video, img.overlay, canvas.boxes { width: 100%; background: #000; border-radius: 8px; display: block; }
+    canvas.boxes { position: absolute; left: 0; top: 0; height: 100%; pointer-events: none; background: transparent; }
+    video[hidden], img.overlay[hidden], canvas.boxes[hidden] { display: none !important; }
     .row { display: flex; gap: 16px; flex-wrap: wrap; margin: 12px 0; }
     .card { background: #1c1c1c; padding: 12px 14px; border-radius: 8px; min-width: 160px; }
     .card.attrs { min-width: 280px; }
@@ -42,8 +44,11 @@
       <div class="card">Inference FPS<br><strong id="inferFps">-</strong></div>
       <div class="card">Detector<br><strong id="detectorState">-</strong></div>
     </div>
-    <video id="player" controls autoplay muted playsinline></video>
-    <img id="overlay" class="overlay" alt="AI detection overlay" hidden />
+    <div class="stage">
+      <video id="player" controls autoplay muted playsinline></video>
+      <canvas id="boxes" class="boxes"></canvas>
+      <img id="overlay" class="overlay" alt="AI detection overlay" hidden />
+    </div>
     <h2>Current detections</h2>
     <pre id="detections">Waiting for detector…</pre>
     <h2>Connection status</h2>
@@ -57,10 +62,12 @@
     const statusEl = document.getElementById("status");
     const detailsEl = document.getElementById("details");
     const overlayEl = document.getElementById("overlay");
+    const boxesEl = document.getElementById("boxes");
     const detectionsEl = document.getElementById("detections");
     let hls = null;
     let pc = null;
     let overlayOn = false;
+    let latestDetections = null;
 
     function authHeaders() {
       return { "Authorization": "Bearer " + token };
@@ -149,7 +156,51 @@
       return res.json();
     }
 
+    function personLabel(person) {
+      if ((person.gender === "male" || person.gender === "female") && person.age != null) {
+        const gender = person.gender.charAt(0).toUpperCase() + person.gender.slice(1);
+        return "ID " + person.track_id + "  " + gender + ", age " + person.age;
+      }
+      if ((person.gender === "male" || person.gender === "female") && person.face_visible) {
+        const gender = person.gender.charAt(0).toUpperCase() + person.gender.slice(1);
+        return "ID " + person.track_id + "  " + gender + ", age uncertain";
+      }
+      return "ID " + person.track_id + "  face not visible";
+    }
+
+    function drawOutlines(data) {
+      latestDetections = data;
+      const width = video.clientWidth;
+      const height = video.clientHeight;
+      if (!width || !height) return;
+      boxesEl.width = width;
+      boxesEl.height = height;
+      const ctx = boxesEl.getContext("2d");
+      ctx.clearRect(0, 0, width, height);
+      if (overlayOn) return;
+      const frameWidth = data.frame_width || video.videoWidth || width;
+      const frameHeight = data.frame_height || video.videoHeight || height;
+      const scaleX = width / frameWidth;
+      const scaleY = height / frameHeight;
+      ctx.lineWidth = 3;
+      ctx.font = "16px sans-serif";
+      (data.people || []).forEach((person) => {
+        const box = person.box || [];
+        if (box.length < 4) return;
+        const x = box[0] * scaleX;
+        const y = box[1] * scaleY;
+        const w = (box[2] - box[0]) * scaleX;
+        const h = (box[3] - box[1]) * scaleY;
+        ctx.strokeStyle = "#00dc50";
+        ctx.strokeRect(x, y, w, h);
+        const label = personLabel(person);
+        ctx.fillStyle = "#00dc50";
+        ctx.fillText(label, x, Math.max(18, y - 6));
+      });
+    }
+
     function renderDetections(data) {
+      drawOutlines(data);
       document.getElementById("visibleCount").textContent = data.visible_people ?? "-";
       document.getElementById("eventCount").textContent = data.people_count ?? data.detection_events ?? "-";
       const people = data.people || [];
@@ -191,12 +242,14 @@
       if (enabled) {
         stopPlayback();
         video.hidden = true;
+        boxesEl.hidden = true;
         overlayEl.hidden = false;
         overlayEl.src = "/api/overlay.mjpg?token=" + encodeURIComponent(token) + "&ts=" + Date.now();
       } else {
         overlayEl.hidden = true;
         overlayEl.removeAttribute("src");
         video.hidden = false;
+        boxesEl.hidden = false;
         startPlayback().catch((err) => {
           setBadge("offline");
           detailsEl.textContent = String(err);
@@ -228,7 +281,13 @@
         setBadge("offline");
         detailsEl.textContent = String(err);
       });
-      setInterval(refreshStatus, 4000);
+      setInterval(refreshStatus, 700);
+      window.addEventListener("resize", () => {
+        if (latestDetections) drawOutlines(latestDetections);
+      });
+      video.addEventListener("loadedmetadata", () => {
+        if (latestDetections) drawOutlines(latestDetections);
+      });
     }
   </script>
 </body>
