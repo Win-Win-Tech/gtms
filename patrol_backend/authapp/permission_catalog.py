@@ -407,6 +407,16 @@ PERMISSION_CATALOG = [
         ],
     ),
     _page(
+        "Vehicle Management",
+        "Vehicle Management",
+        actions=[
+            _act("view", "View", "view"),
+            _act("checkin", "Check In", "create"),
+            _act("checkout", "Check Out", "edit"),
+            _act("export", "Export", "view"),
+        ],
+    ),
+    _page(
         "Payslip",
         "Payslip",
         tabs=[

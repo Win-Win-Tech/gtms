@@ -1,5 +1,6 @@
 """Visitor v5 APIs — site_id on creates; site filter on list/export. Live URLs unchanged."""
 
+from django.http import HttpResponse
 from rest_framework import status
 from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
@@ -366,7 +367,18 @@ class VisitorEntryExportPdfViewV5(APIView):
             if err:
                 return err
             qs = apply_visitor_site_filter(qs, request)
-            return generate_visitor_pdf(qs, request, include_site=True, entry_contact=True)
+            try:
+                content, filename = generate_visitor_pdf(
+                    qs, request, include_site=True, entry_contact=True
+                )
+            except ImportError as exc:
+                return Response(
+                    {"error": str(exc)},
+                    status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                )
+            response = HttpResponse(content, content_type="application/pdf")
+            response["Content-Disposition"] = f'attachment; filename="{filename}"'
+            return response
         except (ValidationError, PermissionDenied) as exc:
             return _v5_error(exc)
 
@@ -562,7 +574,16 @@ class VehicleMovementReportExportPdfViewV5(APIView):
         data, error_response = _vehicle_movement_report_from_request_v5(request)
         if error_response:
             return error_response
-        return generate_vehicle_movement_pdf(data, request=request)
+        try:
+            content, filename = generate_vehicle_movement_pdf(data, request=request)
+        except ImportError as exc:
+            return Response(
+                {"error": str(exc)},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+        response = HttpResponse(content, content_type="application/pdf")
+        response["Content-Disposition"] = f'attachment; filename="{filename}"'
+        return response
 
 
 def _vehicle_overstay_report_from_request_v5(request):

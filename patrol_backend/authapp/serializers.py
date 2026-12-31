@@ -331,8 +331,9 @@ class UserListSerializer(serializers.ModelSerializer):
 
 def sync_user_face_and_index(user, old_location_id=None, new_location_id=None):
     """
-    Recompute face_encoding from face_photo and rebuild FAISS indexes for affected locations.
+    Recompute face_encoding from face_photo and update this user in any loaded FAISS index.
     Clears encoding when photo is missing or no face is detected in the photo.
+    If the organisation index is not loaded, the next identify rebuild includes this user.
     """
     try:
         from patrol_backend.utils.face_utils import refresh_user_face_encoding_from_photo
@@ -356,12 +357,18 @@ def sync_user_face_and_index(user, old_location_id=None, new_location_id=None):
         logger.warning("refresh_user_face_encoding failed user=%s: %s", user.pk, exc)
 
     try:
-        from patrol_backend.utils.face_index import rebuild_location_index
+        from patrol_backend.utils.face_index import sync_loaded_location_index_for_user
 
-        for loc_id in {lid for lid in (old_location_id, new_location_id) if lid}:
-            rebuild_location_index(str(loc_id))
+        # Update only this user in an index that is already loaded.
+        # A full organisation rebuild on every save re-reads every face photo
+        # and can time out the user create/update request.
+        sync_loaded_location_index_for_user(
+            user,
+            old_location_id=old_location_id,
+            new_location_id=new_location_id,
+        )
     except Exception as exc:
-        logger.warning("rebuild_location_index failed user=%s: %s", user.pk, exc)
+        logger.warning("face index update failed user=%s: %s", user.pk, exc)
 
 
 def _try_refresh_face_encoding(user):

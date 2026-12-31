@@ -168,6 +168,160 @@ def rebuild_location_index(location_id: str) -> int:
     return len(user_ids)
 
 
+def _faiss_index_from_vectors(vectors32: np.ndarray, *, inner_product: bool):
+    faiss = _load_faiss()
+    if faiss is None or vectors32 is None or vectors32.shape[0] <= 0:
+        return None
+    if inner_product:
+        index = faiss.IndexFlatIP(int(vectors32.shape[1]))
+    else:
+        index = faiss.IndexFlatL2(int(vectors32.shape[1]))
+    index.add(np.asarray(vectors32, dtype=np.float32))
+    return index
+
+
+def _vectors_without_user(user_ids, vectors32, user_id: str, dim: int):
+    ids = [str(uid) for uid in (user_ids or [])]
+    if vectors32 is None or getattr(vectors32, "shape", (0,))[0] <= 0:
+        matrix = np.empty((0, dim), dtype=np.float32)
+    else:
+        matrix = np.asarray(vectors32, dtype=np.float32)
+    keep = [i for i, uid in enumerate(ids) if uid != str(user_id)]
+    ids = [ids[i] for i in keep]
+    if keep and matrix.shape[0] > 0:
+        matrix = matrix[keep]
+    else:
+        matrix = np.empty((0, dim), dtype=np.float32)
+    return ids, matrix
+
+
+def _vectors_with_user(user_ids, vectors32, user_id: str, vector, dim: int):
+    ids, matrix = _vectors_without_user(user_ids, vectors32, user_id, dim)
+    if vector is None:
+        return ids, matrix
+    row = np.asarray(vector, dtype=np.float32).reshape(1, -1)
+    if row.shape[1] != dim:
+        logger.warning(
+            "Skip face index update for user=%s: expected dim=%s got=%s",
+            user_id,
+            dim,
+            row.shape[1],
+        )
+        return ids, matrix
+    ids.append(str(user_id))
+    matrix = row if matrix.shape[0] == 0 else np.vstack([matrix, row])
+    return ids, matrix.astype(np.float32)
+
+
+def _dlib_vector_for_user(user):
+    if not getattr(user, "face_encoding", None):
+        return None
+    try:
+        from patrol_backend.utils.face_utils import bytes_to_encoding
+
+        enc = bytes_to_encoding(bytes(user.face_encoding))
+        if enc is None:
+            return None
+        return np.asarray(enc, dtype=np.float32)
+    except Exception as exc:
+        logger.warning("Could not read face encoding for user=%s: %s", getattr(user, "pk", None), exc)
+        return None
+
+
+def _insight_vector_for_user(user):
+    if not getattr(user, "face_photo", None):
+        return None
+    try:
+        from patrol_backend.utils.face_insight import get_user_enrolled_insight_embedding
+
+        emb = get_user_enrolled_insight_embedding(user)
+        if emb is None:
+            return None
+        return np.asarray(emb, dtype=np.float32)
+    except Exception as exc:
+        logger.warning("Could not read insight embedding for user=%s: %s", getattr(user, "pk", None), exc)
+        return None
+
+
+def sync_loaded_location_index_for_user(user, old_location_id=None, new_location_id=None) -> None:
+    """
+    Add, replace, or remove one user in indexes that are already loaded.
+    Does not scan the organisation. If an index is not loaded, the next
+    identify call rebuilds it from the database, which includes this user.
+    """
+    if user is None or not getattr(user, "pk", None):
+        return
+
+    user_id = str(user.pk)
+    old_id = str(old_location_id) if old_location_id else None
+    new_id = str(new_location_id) if new_location_id else None
+    include = bool(getattr(user, "is_active", True)) and not bool(getattr(user, "is_deleted", False))
+    backend = getattr(settings, "FACE_RECOGNITION_BACKEND", "dlib")
+
+    dlib_vec = _dlib_vector_for_user(user) if include and new_id else None
+    insight_vec = None
+    if include and new_id and backend == "insightface":
+        insight_vec = _insight_vector_for_user(user)
+
+    for loc_id in {lid for lid in (old_id, new_id) if lid}:
+        with _LOCK:
+            entry = _INDEXES.get(loc_id)
+        if entry is None:
+            continue
+
+        add_here = include and loc_id == new_id
+        dlib_dim = 128
+        if entry.vectors32 is not None and getattr(entry.vectors32, "shape", (0, 0))[0] > 0:
+            dlib_dim = int(entry.vectors32.shape[1])
+        elif dlib_vec is not None:
+            dlib_dim = int(np.asarray(dlib_vec).reshape(-1).shape[0])
+        dlib_ids, dlib_matrix = _vectors_with_user(
+            entry.user_ids,
+            entry.vectors32,
+            user_id,
+            dlib_vec if add_here else None,
+            dlib_dim,
+        )
+        insight_ids = list(entry.insight_user_ids or [])
+        insight_matrix = (
+            np.asarray(entry.insight_vectors32, dtype=np.float32)
+            if entry.insight_vectors32 is not None
+            else np.empty((0, 512), dtype=np.float32)
+        )
+        if backend == "insightface":
+            insight_ids, insight_matrix = _vectors_with_user(
+                entry.insight_user_ids,
+                entry.insight_vectors32,
+                user_id,
+                insight_vec if add_here else None,
+                512,
+            )
+
+        updated = FaceLocationIndex(
+            location_id=loc_id,
+            user_ids=dlib_ids,
+            vectors32=dlib_matrix,
+            faiss_index=_faiss_index_from_vectors(dlib_matrix, inner_product=False),
+            insight_user_ids=insight_ids if backend == "insightface" else entry.insight_user_ids,
+            insight_vectors32=insight_matrix if backend == "insightface" else entry.insight_vectors32,
+            insight_faiss_index=(
+                _faiss_index_from_vectors(insight_matrix, inner_product=True)
+                if backend == "insightface"
+                else entry.insight_faiss_index
+            ),
+        )
+        with _LOCK:
+            if _INDEXES.get(loc_id) is entry:
+                _INDEXES[loc_id] = updated
+        logger.info(
+            "Face index updated for user=%s location=%s dlib_users=%s insight_users=%s",
+            user_id,
+            loc_id,
+            len(dlib_ids),
+            len(insight_ids),
+        )
+
+
 def rebuild_all_indexes() -> int:
     location_ids = (
         User.objects.filter(is_deleted=False, is_active=True, location_id__isnull=False)

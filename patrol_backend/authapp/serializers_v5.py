@@ -3,6 +3,7 @@
 import json
 import uuid
 
+from django.db import transaction
 from rest_framework import serializers
 
 from .serializers import UserListSerializer, UserSerializer
@@ -177,24 +178,42 @@ class UserSerializerV5(_UserAuditFieldsMixin, UserSerializer):
         if all_org_sites is None:
             all_org_sites = False
         validated_data["all_org_sites"] = all_org_sites
-        user = super().create(validated_data)
-        validate_and_sync_user_sites(
-            user,
-            site_ids=site_ids if site_ids is not None else [],
-            all_org_sites=all_org_sites,
-        )
-        return user
+        user = None
+        try:
+            with transaction.atomic():
+                user = super().create(validated_data)
+                validate_and_sync_user_sites(
+                    user,
+                    site_ids=site_ids if site_ids is not None else [],
+                    all_org_sites=all_org_sites,
+                )
+            return user
+        except Exception:
+            if user is not None and getattr(user, "pk", None):
+                try:
+                    from patrol_backend.utils.face_index import sync_loaded_location_index_for_user
+
+                    user.is_deleted = True
+                    sync_loaded_location_index_for_user(
+                        user,
+                        old_location_id=getattr(user, "location_id", None),
+                        new_location_id=None,
+                    )
+                except Exception:
+                    pass
+            raise
 
     def update(self, instance, validated_data):
         site_ids = validated_data.pop("site_ids", None)
         all_org_sites = validated_data.pop("all_org_sites", None)
-        user = super().update(instance, validated_data)
-        role = (getattr(user, "role", None) or "").lower()
-        if role == "support":
-            # Clear any org site binding if promoted / kept as SUPPORT.
-            validate_and_sync_user_sites(user, site_ids=[], all_org_sites=False)
-        elif site_ids is not None or all_org_sites is not None:
-            validate_and_sync_user_sites(user, site_ids=site_ids, all_org_sites=all_org_sites)
+        with transaction.atomic():
+            user = super().update(instance, validated_data)
+            role = (getattr(user, "role", None) or "").lower()
+            if role == "support":
+                # Clear any org site binding if promoted / kept as SUPPORT.
+                validate_and_sync_user_sites(user, site_ids=[], all_org_sites=False)
+            elif site_ids is not None or all_org_sites is not None:
+                validate_and_sync_user_sites(user, site_ids=site_ids, all_org_sites=all_org_sites)
         return user
 
 

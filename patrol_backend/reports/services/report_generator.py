@@ -900,6 +900,63 @@ def _employee_duration_generate(location_id, period, site_id, request, send_pdf,
 
 
 # ---------------------------------------------------------------------------
+# Vehicle jobs (service-store check-in / checkout)
+# ---------------------------------------------------------------------------
+
+def _vehicle_jobs_queryset(location_id, period, site_id, request):
+    from vehicle.utils import filtered_jobs
+
+    return filtered_jobs(request)
+
+
+def _vehicle_jobs_has_data(location_id, period, site_id, request):
+    try:
+        qs = _vehicle_jobs_queryset(location_id, period, site_id, request)
+        return bool(qs is not None and qs.exists())
+    except Exception:
+        logger.exception("vehicle jobs has_data failed")
+        return False
+
+
+def _vehicle_jobs_generate(location_id, period, site_id, request, send_pdf, send_excel, label):
+    from vehicle.exports import generate_vehicle_jobs_excel, generate_vehicle_jobs_pdf
+
+    qs = _vehicle_jobs_queryset(location_id, period, site_id, request)
+    if qs is None or not qs.exists():
+        return []
+    count = qs.count()
+    attachments = []
+    start, _ = _period_dates(period)
+    base = f"vehicle_jobs_{_safe_name(label)}_{start}"
+
+    if send_excel:
+        content, _fname = _http_to_bytes(generate_vehicle_jobs_excel(qs, request))
+        attachments.append(
+            {
+                "filename": f"{base}.xlsx",
+                "content": content,
+                "mime": MIME_XLSX,
+                "format": "excel",
+                "row_count": count,
+                "display_name": f"Vehicle Jobs ({label})",
+            }
+        )
+    if send_pdf:
+        content, _fname = _http_to_bytes(generate_vehicle_jobs_pdf(qs, request))
+        attachments.append(
+            {
+                "filename": f"{base}.pdf",
+                "content": content,
+                "mime": MIME_PDF,
+                "format": "pdf",
+                "row_count": count,
+                "display_name": f"Vehicle Jobs ({label})",
+            }
+        )
+    return attachments
+
+
+# ---------------------------------------------------------------------------
 # Registry
 # ---------------------------------------------------------------------------
 
@@ -911,6 +968,7 @@ _HANDLERS = {
     Item.REPORT_VISITOR_ENTRIES: (_visitor_has_data, _visitor_generate),
     Item.REPORT_VEHICLE_MOVEMENT: (_vehicle_has_data, _vehicle_generate),
     Item.REPORT_VEHICLE_OVERSTAY: (_vehicle_overstay_has_data, _vehicle_overstay_generate),
+    Item.REPORT_VEHICLE_JOBS: (_vehicle_jobs_has_data, _vehicle_jobs_generate),
     Item.REPORT_MONTHLY_ATTENDANCE: (_monthly_att_has_data, _monthly_att_generate),
     Item.REPORT_MONTHLY_LOCATION: (_monthly_loc_has_data, _monthly_loc_generate),
     Item.REPORT_PUBLIC_HOLIDAY_WORKED: (_ph_worked_has_data, _ph_worked_generate),

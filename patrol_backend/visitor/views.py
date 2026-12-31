@@ -310,15 +310,57 @@ def _upsert_visitor(location, ic_number, visitor_name, phone_number):
     )
 
 
-def _is_host_approval_enabled(location_id=None):
+def _settings_site_id(location_id, site_id=None):
+    """Return site_id only when that active site belongs to location_id."""
+    if not location_id or site_id in (None, ""):
+        return None
+    raw = str(site_id).strip()
+    if raw.lower() in ("all", "null", "undefined"):
+        return None
+    try:
+        from scheduler.models import LocationSite
+
+        site = (
+            LocationSite.objects.filter(id=raw, is_active=True, location_id=location_id)
+            .only("id")
+            .first()
+        )
+    except Exception:
+        return None
+    return str(site.id) if site else None
+
+
+def _request_settings_site_id(request, location_id):
+    """Site id from the visitor request, limited to the resolved organisation."""
+    raw = None
+    data = getattr(request, "data", None)
+    if data is not None:
+        try:
+            raw = data.get("site_id")
+        except Exception:
+            raw = None
+    if not raw:
+        raw = request.query_params.get("site_id")
+    return _settings_site_id(location_id, raw)
+
+
+def _is_host_approval_enabled(location_id=None, site_id=None):
     """
-    Reads SiteSetting key 'is_host_approve_enabled' for the given location_id.
+    Reads SiteSetting key 'is_host_approve_enabled'.
+    Lookup is site → org → global when site_id belongs to the organisation.
     Default value is 'true'.
     Returns False if value is 'false', '0', 'no', or 'off', else True.
     """
     try:
         from scheduler.models import SiteSetting
-        val = SiteSetting.get_setting("is_host_approve_enabled", location_id=location_id, default_value="true")
+
+        resolved_site_id = _settings_site_id(location_id, site_id)
+        val = SiteSetting.get_setting(
+            "is_host_approve_enabled",
+            location_id=location_id,
+            site_id=resolved_site_id,
+            default_value="true",
+        )
         if val is None:
             return True
         return str(val).strip().lower() not in ("false", "0", "no", "off")
@@ -326,9 +368,9 @@ def _is_host_approval_enabled(location_id=None):
         return True
 
 
-def _resolve_host(request, host_id, location_id):
+def _resolve_host(request, host_id, location_id, site_id=None):
     if not host_id:
-        if not _is_host_approval_enabled(location_id):
+        if not _is_host_approval_enabled(location_id, site_id=site_id):
             return None, None
         return None, "host_id is required"
     try:
@@ -581,7 +623,8 @@ class VisitorCheckInView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        host, host_err = _resolve_host(request, data.get("host_id"), location_id)
+        site_id = _request_settings_site_id(request, location_id)
+        host, host_err = _resolve_host(request, data.get("host_id"), location_id, site_id=site_id)
         if host_err:
             return Response({"error": host_err}, status=status.HTTP_400_BAD_REQUEST)
 
@@ -651,7 +694,7 @@ class VisitorCheckInView(APIView):
                     status=status.HTTP_400_BAD_REQUEST,
                 )
 
-        approval_enabled = _is_host_approval_enabled(location_id)
+        approval_enabled = _is_host_approval_enabled(location_id, site_id=site_id)
         initial_status = VisitorEntry.STATUS_PENDING_APPROVAL if approval_enabled else VisitorEntry.STATUS_CHECKED_IN
         check_in_dt = None if approval_enabled else timezone.now()
 
@@ -1061,7 +1104,9 @@ class VisitorRescheduleView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        if visit_date == today:
+        if visit_date == today and _is_host_approval_enabled(
+            entry.location_id, site_id=entry.site_id
+        ):
             new_status = VisitorEntry.STATUS_PENDING_APPROVAL
         else:
             new_status = VisitorEntry.STATUS_SCHEDULED
@@ -1450,7 +1495,8 @@ class VisitorInviteCreateView(APIView):
                 {"error": "visitor_name is required"}, status=status.HTTP_400_BAD_REQUEST
             )
 
-        host, host_err = _resolve_host(request, data.get("host_id"), location_id)
+        site_id = _request_settings_site_id(request, location_id)
+        host, host_err = _resolve_host(request, data.get("host_id"), location_id, site_id=site_id)
         if host_err:
             return Response({"error": host_err}, status=status.HTTP_400_BAD_REQUEST)
 
@@ -1577,8 +1623,13 @@ class VisitorCompleteInviteView(APIView):
             entry.visitor.phone_number = phone_number
             entry.visitor.save(update_fields=["phone_number", "modified_on"])
 
+        site_id = _settings_site_id(entry.location_id, entry.site_id) or _request_settings_site_id(
+            request, entry.location_id
+        )
         if data.get("host_id"):
-            host, host_err = _resolve_host(request, data.get("host_id"), entry.location_id)
+            host, host_err = _resolve_host(
+                request, data.get("host_id"), entry.location_id, site_id=site_id
+            )
             if not host_err and host:
                 entry.host = host
 
@@ -1683,7 +1734,7 @@ class VisitorCompleteInviteView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        approval_enabled = _is_host_approval_enabled(entry.location_id)
+        approval_enabled = _is_host_approval_enabled(entry.location_id, site_id=site_id)
         if approval_enabled:
             entry.status = VisitorEntry.STATUS_PENDING_APPROVAL
         else:

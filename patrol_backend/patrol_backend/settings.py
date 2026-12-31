@@ -52,6 +52,7 @@ INSTALLED_APPS = [
     'incident',
     'rollcall',
     'visitor',
+    'vehicle',
     'notifications',
     'django_celery_beat',
     'livetracking',  # Sokcet app
